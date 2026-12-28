@@ -1,5 +1,5 @@
-const C = 'tuition-v17';
-const F = ['./', 'index.html', 'app.js', 'manifest.json', 'icon.svg'];
+const C = 'tuition-v46';
+const F = ['./', 'index.html', 'app.js', 'manifest.json', 'icon.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(

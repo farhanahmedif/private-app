@@ -37,9 +37,10 @@ let tab = 'dash', editId = null, ledgerId = null, receiptId = null;
 let attDate = today(), attBatch = 'all', attRoutineOnly = false, attSummaryOpen = false;
 let payMonth = thisMonth(), repMonth = thisMonth();
 let stuSearch = '', paySearch = '', stuFilter = 'all', stuFormOpen = false, examFormOpen = false, expFormOpen = false, noteFormOpen = false;
-let payShowInactive = false, payOverviewOpen = false, repOpen = false, dataOpen = false;
+let payShowInactive = false, payOverviewOpen = true, repOpen = false, dataOpen = false;
 let pinInput = '', pinErr = false, pinIntroDone = false, pinOffOpen = false, bakAlertDismissed = false;
 let batchExamOpen = false, batchExamBatch = 'all';
+let pendingBackup = null;
 
 function getTutorName() {
   try { return (localStorage.getItem('tutorName') || '').trim(); } catch (e) { return ''; }
@@ -49,7 +50,11 @@ function setTutorName(name) {
     const v = String(name || '').trim();
     if (v) localStorage.setItem('tutorName', v);
     else localStorage.removeItem('tutorName');
-  } catch (e) { /* storage blocked */ }
+    return true;
+  } catch (e) {
+    console.error(e);
+    return false;
+  }
 }
 
 function hashPin(pin) {
@@ -68,7 +73,11 @@ function setStoredPin(hash) {
   try {
     if (hash) localStorage.setItem('tuitionPin', hash);
     else localStorage.removeItem('tuitionPin');
-  } catch (e) { /* storage blocked */ }
+    return true;
+  } catch (e) {
+    console.error(e);
+    return false;
+  }
 }
 let appLocked = Boolean(getStoredPin());
 
@@ -105,6 +114,48 @@ const getAll = s => tx(s, 'readonly', o => o.getAll());
 const put = (s, v) => tx(s, 'readwrite', o => o.put(v));
 const del = (s, k) => tx(s, 'readwrite', o => o.delete(k));
 
+function recordPayment(payment) {
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(['students', 'payments'], 'readwrite');
+    const students = t.objectStore('students');
+    const paymentsStore = t.objectStore('payments');
+    const studentRequest = students.get(payment.studentId);
+    const paymentsRequest = paymentsStore.getAll();
+    let studentReady = false, paymentsReady = false, student, payments, validationError;
+
+    const validateAndSave = () => {
+      if (!studentReady || !paymentsReady || validationError) return;
+      if (!student) {
+        validationError = new Error('স্টুডেন্টের তথ্য পাওয়া যায়নি');
+        return;
+      }
+      if (!Number.isInteger(payment.amount) || payment.amount <= 0) {
+        validationError = new Error('সঠিক টাকার অঙ্ক দিন');
+        return;
+      }
+      const paid = payments.filter(p => p.studentId === payment.studentId && p.month === payment.month)
+        .reduce((sum, p) => sum + p.amount, 0);
+      const due = student.fee - paid;
+      if (due <= 0) validationError = new Error('এই মাসের বেতন ইতিমধ্যে পরিশোধিত');
+      else if (payment.amount > due) validationError = new Error('বাকি টাকার বেশি জমা নেওয়া যাবে না');
+      else paymentsStore.add(payment);
+    };
+
+    studentRequest.onsuccess = () => {
+      student = studentRequest.result;
+      studentReady = true;
+      validateAndSave();
+    };
+    paymentsRequest.onsuccess = () => {
+      payments = paymentsRequest.result;
+      paymentsReady = true;
+      validateAndSave();
+    };
+    t.oncomplete = () => validationError ? reject(validationError) : resolve();
+    t.onerror = t.onabort = () => reject(t.error || new Error('জমার হিসাব সেভ করা যায়নি'));
+  });
+}
+
 function multi(fn) {
   return new Promise((res, rej) => {
     const t = db.transaction(['students', 'attendance', 'payments', 'exams', 'expenses'], 'readwrite');
@@ -121,16 +172,23 @@ function removeStudent(id) {
     E.filter(x => x.studentId === id).forEach(x => e.delete(x.id));
   });
 }
-function importAll(d) {
+function prepareBackup(d) {
   const okS = x => x && typeof x.id === 'string' && typeof x.name === 'string' && Number.isInteger(x.fee) && x.fee >= 0;
   const okA = x => x && typeof x.key === 'string' && typeof x.studentId === 'string' && typeof x.date === 'string' && (x.status === 'p' || x.status === 'a');
   const okP = x => x && typeof x.id === 'string' && typeof x.studentId === 'string' && /^\d{4}-\d{2}$/.test(x.month) && Number.isInteger(x.amount) && x.amount > 0 && typeof x.paidAt === 'string';
-  const okE = x => x && typeof x.id === 'string' && typeof x.studentId === 'string' && typeof x.title === 'string' && typeof x.date === 'string' && typeof x.marks === 'number' && typeof x.total === 'number' && x.total > 0 && x.marks >= 0;
+  const okE = x => x && typeof x.id === 'string' && typeof x.studentId === 'string' && typeof x.title === 'string' && typeof x.date === 'string' && Number.isFinite(x.marks) && Number.isFinite(x.total) && x.total > 0 && x.marks >= 0 && x.marks <= x.total;
   const okX = x => x && typeof x.id === 'string' && typeof x.title === 'string' && /^\d{4}-\d{2}$/.test(x.month) && Number.isInteger(x.amount) && x.amount > 0 && typeof x.date === 'string';
   if (!d || d.app !== 'tuition' || !Array.isArray(d.students) || !Array.isArray(d.attendance) || !Array.isArray(d.payments)) throw new Error('এটি সঠিক ব্যাকআপ ফাইল নয়');
   if (!d.students.every(okS) || !d.attendance.every(okA) || !d.payments.every(okP)) throw new Error('ব্যাকআপ ফাইলের ডেটা ত্রুটিপূর্ণ');
   if (d.exams !== undefined && (!Array.isArray(d.exams) || !d.exams.every(okE))) throw new Error('ব্যাকআপ ফাইলের পরীক্ষার ডেটা ত্রুটিপূর্ণ');
   if (d.expenses !== undefined && (!Array.isArray(d.expenses) || !d.expenses.every(okX))) throw new Error('ব্যাকআপ ফাইলের খরচের ডেটা ত্রুটিপূর্ণ');
+  const examsInput = Array.isArray(d.exams) ? d.exams : [];
+  const expensesInput = Array.isArray(d.expenses) ? d.expenses : [];
+  const uniqueBy = (items, key) => new Set(items.map(item => item[key])).size === items.length;
+  if (!uniqueBy(d.students, 'id') || !uniqueBy(d.attendance, 'key') || !uniqueBy(d.payments, 'id') ||
+      !uniqueBy(examsInput, 'id') || !uniqueBy(expensesInput, 'id')) {
+    throw new Error('ব্যাকআপে একই রেকর্ড একাধিকবার আছে');
+  }
   const stu = d.students.map(x => ({
     id: x.id,
     name: x.name,
@@ -151,35 +209,53 @@ function importAll(d) {
     createdAt: x.createdAt || Date.now()
   }));
   const ids = new Set(stu.map(x => x.id));
-  const exams = Array.isArray(d.exams) ? d.exams : [];
-  const expenses = Array.isArray(d.expenses) ? d.expenses : [];
+  const attendance = d.attendance.filter(x => ids.has(x.studentId))
+    .map(x => ({ key: x.key, studentId: x.studentId, date: x.date, status: x.status }));
+  const payments = d.payments.filter(x => ids.has(x.studentId)).map(x => ({
+    id: x.id,
+    studentId: x.studentId,
+    month: x.month,
+    amount: x.amount,
+    method: String(x.method || 'ক্যাশ'),
+    paidAt: x.paidAt
+  }));
+  const exams = examsInput.filter(x => ids.has(x.studentId)).map(x => ({
+    id: x.id,
+    studentId: x.studentId,
+    title: x.title,
+    marks: x.marks,
+    total: x.total,
+    date: x.date
+  }));
+  const expenses = expensesInput.map(x => ({
+    id: x.id,
+    title: x.title,
+    amount: x.amount,
+    month: x.month,
+    date: x.date
+  }));
+  return {
+    exported: typeof d.exported === 'string' ? d.exported : '',
+    students: stu,
+    attendance,
+    payments,
+    exams,
+    expenses,
+    skipped: {
+      attendance: d.attendance.length - attendance.length,
+      payments: d.payments.length - payments.length,
+      exams: examsInput.length - exams.length
+    }
+  };
+}
+function importAll(data) {
   return multi((s, a, p, e, ex) => {
     s.clear(); a.clear(); p.clear(); e.clear(); ex.clear();
-    stu.forEach(x => s.put(x));
-    d.attendance.filter(x => ids.has(x.studentId)).forEach(x => a.put({ key: x.key, studentId: x.studentId, date: x.date, status: x.status }));
-    d.payments.filter(x => ids.has(x.studentId)).forEach(x => p.put({
-      id: x.id,
-      studentId: x.studentId,
-      month: x.month,
-      amount: x.amount,
-      method: String(x.method || 'ক্যাশ'),
-      paidAt: x.paidAt
-    }));
-    exams.filter(x => ids.has(x.studentId)).forEach(x => e.put({
-      id: x.id,
-      studentId: x.studentId,
-      title: x.title,
-      marks: x.marks,
-      total: x.total,
-      date: x.date
-    }));
-    expenses.forEach(x => ex.put({
-      id: x.id,
-      title: x.title,
-      amount: x.amount,
-      month: x.month,
-      date: x.date
-    }));
+    data.students.forEach(x => s.put(x));
+    data.attendance.forEach(x => a.put(x));
+    data.payments.forEach(x => p.put(x));
+    data.exams.forEach(x => e.put(x));
+    data.expenses.forEach(x => ex.put(x));
   });
 }
 
@@ -276,6 +352,11 @@ function daysStudying(joinDate, createdAt) {
   return diff === null ? 0 : diff + 1;
 }
 
+function avatarGrad(name) {
+  const c = String(name || '?').trim().codePointAt(0) || 63;
+  return 'grad-' + ((Math.abs(c) % 8) + 1);
+}
+
 function joinMonthOf(s) {
   if (s.joinDate && /^\d{4}-\d{2}/.test(s.joinDate)) return s.joinDate.slice(0, 7);
   if (s.createdAt) return localDateStr(s.createdAt).slice(0, 7);
@@ -304,6 +385,8 @@ function nextMonthStr(ym) {
 function prevDuesList() {
   const curM = thisMonth();
   const lastM = prevMonthStr(curM);
+  let cutoffM = lastM;
+  for (let i = 1; i < 36; i++) cutoffM = prevMonthStr(cutoffM);
   const out = [];
 
   S.forEach(s => {
@@ -318,6 +401,7 @@ function prevDuesList() {
 
     let startM = actMonths.sort()[0] || curM;
     if (jm && jm > startM) startM = jm;
+    if (startM < cutoffM) startM = cutoffM;
     if (startM > lastM) return;
 
     let m = startM, guard = 0;
@@ -367,6 +451,7 @@ function vDash() {
   const pr = act.filter(s => (attOf(s.id, d) || {}).status === 'p').length;
   const ab = act.filter(s => (attOf(s.id, d) || {}).status === 'a').length;
   const un = act.length - pr - ab;
+  const collectionPct = exp > 0 ? Math.min(100, Math.round((coll / exp) * 100)) : (coll > 0 ? 100 : 0);
 
   const hasAnyRoutine = act.some(s => Array.isArray(s.days) && s.days.length > 0);
   const todayRoutine = act.filter(s => Array.isArray(s.days) && s.days.includes(wday))
@@ -401,6 +486,11 @@ function vDash() {
         (spent > 0 ? '<small style="margin-top:4px;margin-bottom:0">খরচ: ' + taka(spent) + ' • নিট আয়: <b style="display:inline;font-size:inherit" class="' + (coll - spent >= 0 ? 'ok' : 'no') + '">' + taka(coll - spent) + '</b></small>' : '') +
       '</div>' +
       '<div>' + (dueT > 0 ? '<span class="pill no">' + bn(dues.length) + ' জনের বাকি</span>' : '<span class="pill ok">সব পরিশোধিত ✨</span>') + '</div>' +
+      (exp > 0 || coll > 0 ? '<div class="hero-progress">' +
+        '<div class="hero-progress-heading"><span>এ মাসের ফি আদায়</span><b>' + bn(collectionPct) + '%</b></div>' +
+        '<div class="hero-progress-track" role="progressbar" aria-label="এ মাসের ফি আদায়" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + collectionPct + '"><span style="width:' + collectionPct + '%"></span></div>' +
+        '<div class="hero-progress-note"><span>আদায় ' + taka(coll) + '</span><span>প্রাপ্য ' + taka(exp) + '</span></div>' +
+      '</div>' : '') +
     '</div>' +
     '<div class="stats">' +
       '<div class="stat"><small>সক্রিয় স্টুডেন্ট</small><b>' + bn(act.length) + ' জন</b></div>' +
@@ -465,11 +555,6 @@ function vDash() {
         (wa ? '<a class="btn sm wa" target="_blank" href="' + wa + '">তাগিদ</a>' : '') +
         '<button class="btn sm ghost" data-act="ledger" data-id="' + esc(x.s.id) + '">খাতা</button></span></div>';
     }).join('') : empty('এ মাসে কারও বাকি নেই।')) + '</section>';
-}
-
-function avatarGrad(name) {
-  const c = String(name || '?').trim().codePointAt(0) || 63;
-  return 'grad-' + ((Math.abs(c) % 8) + 1);
 }
 
 function stuListHtml() {
@@ -542,8 +627,8 @@ function stuListHtml() {
         '</div>' +
       '</div>' +
       '<div class="stu-card-footer">' +
+        '<button class="stu-btn primary" data-act="ledger" data-id="' + esc(s.id) + '">খাতা</button>' +
         (wa ? '<a class="stu-btn wa" target="_blank" href="' + wa + '">WhatsApp</a>' : '') +
-        '<button class="stu-btn ghost" data-act="ledger" data-id="' + esc(s.id) + '">খাতা</button>' +
         '<button class="stu-btn ghost" data-act="edit" data-id="' + esc(s.id) + '">সম্পাদনা</button>' +
         '<button class="stu-btn danger" data-act="delstu" data-id="' + esc(s.id) + '">মুছুন</button>' +
       '</div>' +
@@ -559,17 +644,20 @@ function vStu() {
   const existingBatches = [...new Set(S.map(s => s.batch).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'bn'));
   const eDays = Array.isArray(e.days) ? e.days : [];
 
-  return '<section class="blk">' +
-    '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">' +
-      '<div>' +
-        '<h2 style="margin:0;font-size:18px">স্টুডেন্ট তালিকা (' + bn(S.length) + ' জন)</h2>' +
-        '<small class="mu">সক্রিয়: ' + bn(actCount) + ' জন | পড়া বন্ধ: ' + bn(inactCount) + ' জন</small>' +
+  return '<section class="blk stu-heading">' +
+    '<div class="stu-heading-row" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">' +
+      '<div class="stu-heading-copy">' +
+        '<h2 class="stu-heading-title" style="margin:0;font-size:18px">স্টুডেন্ট তালিকা (' + bn(S.length) + ' জন)</h2>' +
+        '<div class="stu-counts">' +
+          '<span class="stu-count active">সক্রিয় <b>' + bn(actCount) + '</b></span>' +
+          '<span class="stu-count inactive">পড়া বন্ধ <b>' + bn(inactCount) + '</b></span>' +
+        '</div>' +
       '</div>' +
-      '<button class="btn sm ' + (isFormVisible ? 'ghost' : 'primary') + '" data-act="toggle-stu-form">' +
+      '<button class="btn sm stu-add ' + (isFormVisible ? 'ghost' : 'primary') + '" data-act="toggle-stu-form">' +
         (isFormVisible ? '✕ ফর্ম লুকান' : '+ নতুন স্টুডেন্ট যোগ করুন') +
       '</button>' +
     '</div>' +
-    (S.length ? '<div class="acts" style="margin-top:10px;gap:6px">' +
+    (S.length ? '<div class="acts stu-tools" style="margin-top:10px;gap:6px">' +
       '<button class="btn sm ghost" data-act="open-batch-exam">📝 পরীক্ষা নিন</button>' +
       '<button class="btn sm ghost" data-act="exp-csv-stu">স্টুডেন্ট CSV</button>' +
       '<button class="btn sm ghost" data-act="print-stu">স্টুডেন্ট প্রিন্ট</button>' +
@@ -602,7 +690,7 @@ function vStu() {
         '</form>' +
       '</section>'
     : '') +
-    '<section class="blk">' +
+    '<section class="blk stu-directory">' +
       '<div class="filter-tabs">' +
         '<button class="filter-btn ' + (stuFilter === 'all' ? 'on' : '') + '" data-act="stu-filter" data-filter="all">সবাই (' + bn(S.length) + ')</button>' +
         '<button class="filter-btn ' + (stuFilter === 'active' ? 'on' : '') + '" data-act="stu-filter" data-filter="active">নিয়মিত (' + bn(actCount) + ')</button>' +
@@ -624,34 +712,34 @@ function vAtt() {
   const ab = act.filter(s => (attOf(s.id, attDate) || {}).status === 'a').length;
   const un = act.length - pr - ab;
 
-  return '<section class="blk"><h2>হাজিরা</h2>' +
-    '<label>তারিখ' +
-      '<div class="month-nav" style="margin-top:5px">' +
+  return '<section class="blk att-controls"><h2>হাজিরা</h2>' +
+    '<label class="att-date-label"><span>তারিখ</span>' +
+      '<div class="month-nav att-date-nav" style="margin-top:5px">' +
         '<button class="btn sm ghost" type="button" data-act="att-prev-d" aria-label="আগের দিন">‹</button>' +
         '<input type="date" id="attd" max="' + today() + '" value="' + esc(attDate) + '">' +
         '<button class="btn sm ghost" type="button" data-act="att-next-d" aria-label="পরের দিন"' + (attDate >= today() ? ' disabled style="opacity:0.45"' : '') + '>›</button>' +
       '</div>' +
     '</label>' +
-    ((batches.length || hasRoutine) ? '<div class="filter-tabs" style="margin-top:10px;margin-bottom:4px">' +
+    ((batches.length || hasRoutine) ? '<div class="filter-tabs att-filters" style="margin-top:10px;margin-bottom:4px">' +
       (batches.length ? '<button class="filter-btn ' + (attBatch === 'all' ? 'on' : '') + '" data-act="att-batch" data-batch="all">সব ব্যাচ</button>' +
         batches.map(b => '<button class="filter-btn ' + (attBatch === b ? 'on' : '') + '" data-act="att-batch" data-batch="' + esc(b) + '">' + esc(b) + '</button>').join('') : '') +
       (hasRoutine ? '<button class="filter-btn ' + (attRoutineOnly ? 'on' : '') + '" data-act="att-routine">📅 ' + dayLabel(attWday) + 'বারের রুটিন</button>' : '') +
     '</div>' : '') +
-    (act.length ? '<div class="acts" style="margin-top:12px">' +
+    (act.length ? '<div class="acts att-tools" style="margin-top:12px">' +
       '<button class="btn sm okb" data-act="att-all-p">সবাই উপস্থিত</button>' +
       '<button class="btn sm ghost danger" data-act="att-clear">হাজিরা মুছুন</button>' +
       '<button class="btn sm ghost" data-act="open-batch-exam">📝 পরীক্ষা নিন</button>' +
       '<button class="btn sm ghost" data-act="att-summary">' + (attSummaryOpen ? 'সারসংক্ষেপ লুকান' : 'মাসিক সারসংক্ষেপ') + '</button>' +
     '</div>' +
-    '<div class="acts" style="margin-top:12px;gap:6px">' +
-      '<span class="pill ok">উপস্থিত ' + bn(pr) + '</span>' +
-      '<span class="pill no">অনুপস্থিত ' + bn(ab) + '</span>' +
-      (un > 0 ? '<span class="pill neutral">বাকি ' + bn(un) + '</span>' : '') +
+    '<div class="att-counts">' +
+      '<span class="att-count present"><small>উপস্থিত</small><b>' + bn(pr) + '</b></span>' +
+      '<span class="att-count absent"><small>অনুপস্থিত</small><b>' + bn(ab) + '</b></span>' +
+      '<span class="att-count pending"><small>বাকি</small><b>' + bn(un) + '</b></span>' +
     '</div>' : '') +
     '</section>' +
     (attSummaryOpen && act.length ? (() => {
       const m = attDate.slice(0, 7);
-      return '<section class="blk">' +
+      return '<section class="blk att-month-summary">' +
         '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">' +
           '<h2 style="margin:0">এ মাসের উপস্থিতি (' + bn(m) + ')</h2>' +
           '<span class="acts" style="gap:6px">' +
@@ -671,7 +759,7 @@ function vAtt() {
         }).join('') +
       '</section>';
     })() : '') +
-    '<section class="blk">' + (act.length ? act.map(s => {
+    '<section class="blk att-list">' + (act.length ? act.map(s => {
       const st = (attOf(s.id, attDate) || {}).status;
       const phone = s.gphone || s.phone;
       const waAbsent = (st === 'a' && phone) ? waLink(phone, 'আসসালামু আলাইকুম। আপনার সন্তান ' + s.name + ' আজ ' + bn(attDate) + ' তারিখে টিউশনে উপস্থিত ছিল না।') : null;
@@ -685,7 +773,7 @@ function vAtt() {
         '<button class="btn sm ' + (st === 'a' ? 'nob' : 'ghost') + '" data-act="att" data-st="a" data-id="' + esc(s.id) + '">অনুপস্থিত</button>' +
         (waAbsent ? '<a class="btn sm wa" target="_blank" href="' + waAbsent + '">নোটিশ</a>' : '') +
         '</span></div>';
-    }).join('') : empty(actAll.length ? 'এই ফিল্টারে কোনো স্টুডেন্ট নেই।' : 'আগে স্টুডেন্ট যোগ করুন।')) + '</section>';
+    }).join('') : '<div class="empty-state"><b>' + (actAll.length ? 'এই ফিল্টারে কোনো স্টুডেন্ট নেই।' : 'আগে স্টুডেন্ট যোগ করুন।') + '</b></div>') + '</section>';
 }
 
 function payListHtml() {
@@ -788,7 +876,7 @@ function vPay() {
         '<div class="progress-fill" style="width:' + pct + '%;background:linear-gradient(90deg,var(--ok),var(--hl));height:100%;border-radius:999px;transition:width 0.5s ease"></div>' +
       '</div>' +
     '</div>' +
-    '<div class="acts" style="margin-bottom:16px;gap:8px;display:flex;flex-wrap:wrap">' +
+    '<div class="acts pay-tools" style="margin-bottom:16px;gap:8px;display:flex;flex-wrap:wrap">' +
       '<button class="btn sm ghost" data-act="exp-csv-pay">পেমেন্ট CSV</button>' +
       '<button class="btn sm ghost" data-act="exp-csv-exp">খরচ CSV</button>' +
       '<button class="btn sm ghost" data-act="print-pay">প্রিন্ট রিপোর্ট</button>' +
@@ -868,7 +956,15 @@ function report(m = repMonth) {
   });
   return out + '\nমোট আদায়: ' + taka(col) + '\nমোট বাকি: ' + taka(due) + (spent > 0 ? '\nমোট খরচ: ' + taka(spent) + '\nনিট আয়: ' + taka(col - spent) : '');
 }
-const markBackup = () => { try { localStorage.setItem('lastBackup', today()); } catch (e) { /* ignore */ } };
+const markBackup = () => {
+  try {
+    localStorage.setItem('lastBackup', today());
+    return true;
+  } catch (e) {
+    console.error(e);
+    return false;
+  }
+};
 
 function tablesHtml() {
   const cnt = (id, st) => A.filter(a => a.studentId === id && a.status === st).length;
@@ -877,11 +973,17 @@ function tablesHtml() {
   const pay = [...P].sort((a, b) => b.paidAt.localeCompare(a.paidAt)).map(x => '<tr><td>' + esc(bn(x.paidAt)) + '</td><td>' + esc(sname(x.studentId)) + '</td><td>' + esc(bn(x.month)) + '</td><td>' + esc(x.method || 'ক্যাশ') + '</td><td>' + taka(x.amount) + '</td></tr>').join('');
   const exm = [...E].sort((a, b) => b.date.localeCompare(a.date)).map(x => '<tr><td>' + esc(bn(x.date)) + '</td><td>' + esc(sname(x.studentId)) + '</td><td>' + esc(x.title) + '</td><td>' + bn(x.marks) + ' / ' + bn(x.total) + '</td></tr>').join('');
   const exp = [...X].sort((a, b) => b.date.localeCompare(a.date)).map(x => '<tr><td>' + esc(bn(x.date)) + '</td><td>' + esc(bn(x.month)) + '</td><td>' + esc(x.title) + '</td><td>' + taka(x.amount) + '</td></tr>').join('');
-  return '<h2>স্টুডেন্ট</h2><table><tr><th>নাম</th><th>ক্লাস</th><th>বিষয়</th><th>ব্যাচ</th><th>রুটিন ও সময়</th><th>টার্গেট ক্লাস</th><th>শুরুর তারিখ</th><th>ফোন</th><th>অভিভাবকের ফোন</th><th>ফি</th><th>অবস্থা</th></tr>' + stu + '</table>' +
-    '<h2>হাজিরা (মোট দিন)</h2><table><tr><th>নাম</th><th>উপস্থিত</th><th>অনুপস্থিত</th></tr>' + att + '</table>' +
-    '<h2>বেতন জমা</h2><table><tr><th>তারিখ</th><th>নাম</th><th>মাস</th><th>মেথড</th><th>টাকা</th></tr>' + pay + '</table>' +
-    (E.length ? '<h2>পরীক্ষা ও রেজাল্ট</h2><table><tr><th>তারিখ</th><th>নাম</th><th>পরীক্ষা</th><th>নম্বর</th></tr>' + exm + '</table>' : '') +
-    (X.length ? '<h2>টিউশন খরচ</h2><table><tr><th>তারিখ</th><th>মাস</th><th>বিবরণ</th><th>টাকা</th></tr>' + exp + '</table>' : '');
+  const tableGroup = (title, count, headers, rows, emptyText) =>
+    '<section class="dt-group"><div class="dt-group-heading"><h3>' + title + '</h3><span class="dt-count">' + bn(count) + '</span></div>' +
+      (count
+        ? '<div class="dt-table-scroll"><table><thead><tr>' + headers.map(h => '<th scope="col">' + h + '</th>').join('') + '</tr></thead><tbody>' + rows + '</tbody></table></div>'
+        : '<p class="dt-no-data">' + emptyText + '</p>') +
+    '</section>';
+  return tableGroup('স্টুডেন্ট', S.length, ['নাম', 'ক্লাস', 'বিষয়', 'ব্যাচ', 'রুটিন ও সময়', 'টার্গেট ক্লাস', 'শুরুর তারিখ', 'ফোন', 'অভিভাবকের ফোন', 'ফি', 'অবস্থা'], stu, 'কোনো স্টুডেন্ট যোগ করা হয়নি।') +
+    tableGroup('হাজিরা (মোট দিন)', S.length, ['নাম', 'উপস্থিত', 'অনুপস্থিত'], att, 'হাজিরার তথ্য দেখাতে আগে স্টুডেন্ট যোগ করুন।') +
+    tableGroup('বেতন জমা', P.length, ['তারিখ', 'নাম', 'মাস', 'মেথড', 'টাকা'], pay, 'এখনো কোনো বেতনের তথ্য নেই।') +
+    (E.length ? tableGroup('পরীক্ষা ও রেজাল্ট', E.length, ['তারিখ', 'নাম', 'পরীক্ষা', 'নম্বর'], exm, 'কোনো পরীক্ষার তথ্য নেই।') : '') +
+    (X.length ? tableGroup('টিউশন খরচ', X.length, ['তারিখ', 'মাস', 'বিবরণ', 'টাকা'], exp, 'কোনো খরচের তথ্য নেই।') : '');
 }
 
 function backupHtml() {
@@ -905,9 +1007,22 @@ async function readBackup(file) {
 }
 
 function dataSection() {
-  return '<section class="blk"><h2>সব তথ্য দেখুন</h2><p class="mu">স্টুডেন্ট, হাজিরা ও বেতনের সব হিসাব এক পেজে।</p>' +
-    '<div class="acts"><button class="btn ghost" data-act="data">' + (dataOpen ? 'লুকান' : 'দেখুন') + '</button></div>' +
-    (dataOpen ? '<style>.dt table{border-collapse:collapse;width:100%}.dt th,.dt td{border:1px solid var(--bd);padding:8px 10px;text-align:left;font-size:14px}.dt th{background:var(--bg)}.dt h2{font-size:16px;margin:16px 0 8px}</style><div class="dt" style="overflow-x:auto">' + tablesHtml() + '</div>' : '') + '</section>';
+  const hasData = S.length || A.length || P.length || E.length || X.length;
+  const metrics = [
+    ['স্টুডেন্ট', S.length, 'students'],
+    ['হাজিরা', A.length, 'attendance'],
+    ['বেতন জমা', P.length, 'payments'],
+    ['পরীক্ষা', E.length, 'exams'],
+    ['খরচ', X.length, 'expenses']
+  ].map(item => '<div class="data-metric ' + item[2] + '"><span>' + item[0] + '</span><b>' + bn(item[1]) + '</b></div>').join('');
+  return '<section class="blk data-section"><div class="data-heading"><div><h2>সব তথ্য দেখুন</h2><p class="mu">স্টুডেন্ট, হাজিরা ও বেতনের সব হিসাব এক পেজে।</p></div><span class="data-local">এই ডিভাইসের তথ্য</span></div>' +
+    '<div class="acts"><button class="btn primary data-toggle" data-act="data">' + (dataOpen ? 'তথ্য লুকান' : 'সব তথ্য খুলুন') + '</button></div>' +
+    (dataOpen
+      ? '<div class="data-metrics" aria-label="তথ্যের সারাংশ">' + metrics + '</div>' +
+        (hasData
+          ? '<p class="dt-help">মোবাইলে প্রতিটি টেবিল ডানে-বামে সরিয়ে সব কলাম দেখুন।</p><div class="dt">' + tablesHtml() + '</div>'
+          : '<div class="empty-state data-empty"><span class="data-empty-icon" aria-hidden="true">📊</span><b>এখনো কোনো তথ্য নেই।</b><p>স্টুডেন্ট, হাজিরা বা বেতনের তথ্য যোগ করলে এখানে দেখা যাবে।</p></div>')
+      : '') + '</section>';
 }
 
 function chartSection() {
@@ -921,38 +1036,45 @@ function chartSection() {
     return { ym, inc, exp, net: inc - exp };
   });
   const maxVal = Math.max(1, ...rows.map(r => Math.max(r.inc, r.exp)));
-  return '<section class="blk"><h2>৬ মাসের আয় বনাম খরচ</h2>' +
-    '<div class="acts" style="gap:10px;font-size:12px;margin-bottom:6px">' +
-      '<span><span style="display:inline-block;width:10px;height:10px;border-radius:99px;background:var(--ok);margin-right:4px"></span>আদায়</span>' +
-      '<span><span style="display:inline-block;width:10px;height:10px;border-radius:99px;background:var(--no);margin-right:4px"></span>খরচ</span>' +
-    '</div>' +
-    '<div class="chart-bars">' + rows.map(r =>
-      '<div class="chart-row">' +
-        '<span class="mu">' + esc(bn(r.ym)) + '</span>' +
-        '<div class="chart-track">' +
-          '<div class="chart-bar inc" style="width:' + Math.round((r.inc / maxVal) * 100) + '%"></div>' +
-          (r.exp > 0 ? '<div class="chart-bar exp" style="width:' + Math.round((r.exp / maxVal) * 100) + '%"></div>' : '') +
+  const totalInc = rows.reduce((sum, r) => sum + r.inc, 0);
+  const totalExp = rows.reduce((sum, r) => sum + r.exp, 0);
+  const totalNet = totalInc - totalExp;
+  const totals = [
+    ['৬ মাসে মোট আদায়', totalInc, 'income'],
+    ['৬ মাসে মোট খরচ', totalExp, 'expense'],
+    ['৬ মাসে নিট', totalNet, totalNet >= 0 ? 'positive' : 'negative']
+  ];
+  return '<section class="blk finance-overview">' +
+    '<div class="finance-chart-heading"><div><h2>৬ মাসের আয় বনাম খরচ</h2><p class="mu">প্রতি মাসের আদায়, খরচ ও নিট হিসাব</p></div><span class="finance-period">শেষ ৬ মাস</span></div>' +
+    '<div class="finance-total-grid">' + totals.map(item =>
+      '<div class="finance-total-card ' + item[2] + '"><span>' + item[0] + '</span><b>' + taka(item[1]) + '</b></div>'
+    ).join('') + '</div>' +
+    '<div class="finance-month-list">' + rows.map(r =>
+      '<article class="finance-month-row">' +
+        '<div class="finance-month-heading"><b>' + esc(bn(r.ym)) + '</b><strong class="finance-net ' + (r.net >= 0 ? 'positive' : 'negative') + '"><small>নিট</small>' + taka(r.net) + '</strong></div>' +
+        '<div class="finance-breakdown">' +
+          '<div class="finance-item"><div class="finance-item-label"><span>আদায়</span><b>' + taka(r.inc) + '</b></div><div class="finance-track"><span class="finance-bar income" style="width:' + Math.round((r.inc / maxVal) * 100) + '%"></span></div></div>' +
+          '<div class="finance-item"><div class="finance-item-label"><span>খরচ</span><b>' + taka(r.exp) + '</b></div><div class="finance-track"><span class="finance-bar expense" style="width:' + Math.round((r.exp / maxVal) * 100) + '%"></span></div></div>' +
         '</div>' +
-        '<b class="' + (r.net >= 0 ? 'ok' : 'no') + '" style="font-size:12px;white-space:nowrap">' + taka(r.net) + '</b>' +
-      '</div>'
+      '</article>'
     ).join('') + '</div></section>';
 }
 
 function pinSection() {
   const hasPin = Boolean(getStoredPin());
-  return '<section class="blk"><h2>অ্যাপ নিরাপত্তা (পিন লক)</h2>' +
+  return '<section class="blk pin-settings-card"><h2>অ্যাপ নিরাপত্তা (পিন লক)</h2>' +
     (hasPin
-      ? '<p class="mu">৪-ডিজিট পিন লক চালু আছে ✅</p>' +
-        '<div class="acts" style="gap:8px">' +
+      ? '<p class="mu">৪-ডিজিট পিন লক চালু আছে ✅ <small class="pin-warning">এটি শুধু স্ক্রিন লক; ব্রাউজারের ডেটা এনক্রিপ্ট করে না।</small></p>' +
+        '<div class="acts pin-actions" style="gap:8px">' +
           '<button class="btn sm primary" data-act="lock-now">🔒 এখনই লক করুন</button>' +
           '<button class="btn sm danger" data-act="toggle-pin-off">' + (pinOffOpen ? 'বাতিল' : 'পিন বন্ধ করুন') + '</button>' +
         '</div>' +
-        (pinOffOpen ? '<form id="pof" autocomplete="off" style="margin-top:12px;background:var(--bg);border:1px solid var(--bd);border-radius:var(--radius);padding:12px">' +
+        (pinOffOpen ? '<form id="pof" class="pin-disable-form" autocomplete="off" style="margin-top:12px;background:var(--bg);border:1px solid var(--bd);border-radius:var(--radius);padding:12px">' +
           '<label>বন্ধ করতে বর্তমান ৪-ডিজিট পিন দিন<input name="pin" type="password" inputmode="numeric" maxlength="4" required placeholder="****"></label>' +
           '<button class="btn sm danger" type="submit">পিন বন্ধ করুন</button>' +
         '</form>' : '')
-      : '<p class="mu">অ্যাপে আপনার হিসাব ও নম্বর সুরক্ষিত রাখতে ৪-ডিজিট পিন লক চালু করতে পারেন। <small style="display:block;margin-top:4px;color:var(--warn)">সতর্কতা: পিন ভুলে গেলে ব্রাউজার ডেটা রিসেট করা ছাড়া খোলা যাবে না।</small></p>' +
-        '<form id="pf" autocomplete="off">' +
+      : '<p class="mu">অ্যাপ খোলার আগে পিন চাইলে ৪-ডিজিট পিন লক চালু করুন। <small class="pin-warning">এটি শুধু স্ক্রিন লক; ব্রাউজারের ডেটা এনক্রিপ্ট করে না। পিন ভুলে গেলে ব্রাউজার ডেটা রিসেট করা ছাড়া খোলা যাবে না।</small></p>' +
+        '<form id="pf" class="pin-form" autocomplete="off">' +
           '<label>নতুন ৪-ডিজিট পিন<input name="pin" type="password" inputmode="numeric" maxlength="4" required placeholder="যেমন: 1234 বা ১২৩৪"></label>' +
           '<button class="btn sm primary" type="submit">পিন চালু করুন</button>' +
         '</form>') +
@@ -961,34 +1083,69 @@ function pinSection() {
 
 function profileSection() {
   const tName = getTutorName();
-  return '<section class="blk"><h2>টিউটর / কোচিং প্রোফাইল</h2>' +
+  return '<section class="blk profile-card"><h2>টিউটর / কোচিং প্রোফাইল</h2>' +
     '<p class="mu">আপনার নাম বা কোচিংয়ের নাম দিলে মানি রসিদ ও রিপোর্টে সেটি দেখাবে।</p>' +
-    '<form id="tf" autocomplete="off">' +
+    '<form id="tf" class="profile-form" autocomplete="off">' +
       '<label>আপনার নাম / কোচিংয়ের নাম<input name="tutorName" maxlength="60" placeholder="যেমন: ফারহান স্যার / মডেল একাডেমি" value="' + esc(tName) + '"></label>' +
-      '<button class="btn sm primary" type="submit">নাম সেভ করুন</button>' +
+      '<button class="btn sm primary profile-save" type="submit">নাম সেভ করুন</button>' +
     '</form></section>';
 }
 
 function vBak() {
   let last = 'এখনো নেওয়া হয়নি';
   try { const v = localStorage.getItem('lastBackup'); if (v) last = v; } catch (e) { /* storage blocked */ }
-  return chartSection() + dataSection() + '<section class="blk"><h2>ব্যাকআপ নিন</h2><p class="mu">সব ডেটা শুধু এই ডিভাইসের ব্রাউজারে থাকে। বাটন চাপলে ফাইল ডাউনলোড বা শেয়ার হবে, সেখান থেকে Google Drive, WhatsApp বা Files-এ সেভ করে রাখুন।</p>' +
-    '<p>শেষ ব্যাকআপ: ' + esc(bn(last)) + '</p><div class="acts" style="gap:8px"><button class="btn primary" data-act="exp">ব্যাকআপ সেভ করুন</button><button class="btn sm wa" data-act="share-bak-wa">হোয়াটসঅ্যাপে ব্যাকআপ</button></div></section>' +
-    '<section class="blk"><h2>ডেটা ফিরিয়ে আনুন</h2><p class="mu">আগে সেভ করা ব্যাকআপ ফাইলটি বেছে নিন।</p>' +
-    '<label class="btn ghost" style="margin:0">ফাইল বেছে নিন<input type="file" id="imp" hidden></label></section>' +
-    '<section class="blk"><h2>মাসিক রিপোর্ট (' + bn(repMonth) + ')</h2><p class="mu">পড়ার মতো সহজ লেখা, WhatsApp-এ পাঠানো যায়।</p>' +
+  return chartSection() + dataSection() + '<section class="blk backup-card"><h2>ব্যাকআপ নিন</h2><p class="mu">সব ডেটা শুধু এই ডিভাইসের ব্রাউজারে থাকে। ব্যাকআপ ফাইল ডাউনলোড করে নিরাপদ জায়গায়—যেমন Google Drive বা Files-এ—সেভ রাখুন।</p>' +
+    '<div class="backup-status"><span>শেষ ব্যাকআপ</span><b>' + esc(bn(last)) + '</b></div>' +
+    '<div class="acts backup-actions"><button class="btn primary backup-save" data-act="exp">ব্যাকআপ সেভ করুন</button><button class="btn sm wa" data-act="share-bak-wa">হোয়াটসঅ্যাপে ব্যাকআপ</button></div></section>' +
+    '<section class="blk restore-card"><h2>ডেটা ফিরিয়ে আনুন</h2><p class="mu">আগে সেভ করা ব্যাকআপ ফাইলটি বেছে নিন।</p>' +
+    '<p class="restore-warning">ফিরিয়ে আনলে এই ডিভাইসের বর্তমান ডেটা ব্যাকআপের ডেটা দিয়ে বদলে যাবে।</p>' +
+    '<label class="btn ghost restore-picker">ফাইল বেছে নিন<input type="file" id="imp" accept=".html,.json,application/json,text/html" hidden></label></section>' +
+    '<section class="blk report-card"><h2>মাসিক রিপোর্ট (' + bn(repMonth) + ')</h2><p class="mu">পড়ার মতো সহজ লেখা, WhatsApp-এ পাঠানো যায়।</p>' +
     '<label>রিপোর্টের মাস' +
-      '<div class="month-nav" style="margin-top:5px">' +
+      '<div class="month-nav report-month-nav" style="margin-top:5px">' +
         '<button class="btn sm ghost" type="button" data-act="rep-prev-m" aria-label="আগের মাস">‹</button>' +
         '<input type="month" id="repm" value="' + esc(repMonth) + '">' +
         '<button class="btn sm ghost" type="button" data-act="rep-next-m" aria-label="পরের মাস">›</button>' +
       '</div>' +
     '</label>' +
-    '<div class="acts" style="margin-top:12px;gap:6px"><button class="btn ghost" data-act="rep">' + (repOpen ? 'লুকান' : 'রিপোর্ট দেখুন') + '</button>' +
+    '<div class="acts report-actions" style="margin-top:12px;gap:6px"><button class="btn ghost" data-act="rep">' + (repOpen ? 'লুকান' : 'রিপোর্ট দেখুন') + '</button>' +
     (repOpen ? '<button class="btn primary" data-act="rshare">শেয়ার করুন</button><button class="btn sm wa" data-act="share-report-wa">হোয়াটসঅ্যাপে রিপোর্ট</button><button class="btn ghost" data-act="rcopy">কপি</button>' : '') + '</div>' +
-    (repOpen ? '<pre class="rep">' + esc(report(repMonth)) + '</pre>' : '') + '</section>' +
+    (repOpen ? '<pre class="rep report-output">' + esc(report(repMonth)) + '</pre>' : '') + '</section>' +
     profileSection() +
     pinSection();
+}
+
+function vRestorePreview() {
+  if (!pendingBackup) return '';
+  const { data, fileName } = pendingBackup;
+  const exportedAt = data.exported && Number.isFinite(Date.parse(data.exported))
+    ? bn(localDateStr(Date.parse(data.exported)))
+    : 'তারিখ পাওয়া যায়নি';
+  const skipped = Object.values(data.skipped).reduce((sum, count) => sum + count, 0);
+  const counts = [
+    ['স্টুডেন্ট', data.students.length],
+    ['হাজিরা', data.attendance.length],
+    ['বেতন জমা', data.payments.length],
+    ['পরীক্ষা', data.exams.length],
+    ['খরচ', data.expenses.length]
+  ];
+  return '<div class="modal-overlay no-print restore-preview-overlay" data-act="cancel-restore">' +
+    '<section class="modal restore-preview" role="dialog" aria-modal="true" aria-labelledby="restore-preview-title">' +
+      '<div class="restore-preview-head"><h2 id="restore-preview-title">ব্যাকআপ যাচাই করুন</h2>' +
+        '<button class="btn sm ghost" data-act="cancel-restore" aria-label="বন্ধ করুন">✕</button></div>' +
+      '<div class="restore-preview-file"><span>ফাইল</span><b>' + esc(fileName) + '</b></div>' +
+      '<div class="restore-preview-file"><span>ব্যাকআপের তারিখ</span><b>' + esc(exportedAt) + '</b></div>' +
+      '<div class="restore-preview-counts">' + counts.map(item =>
+        '<div class="restore-preview-count"><span>' + item[0] + '</span><b>' + bn(item[1]) + '</b></div>'
+      ).join('') + '</div>' +
+      '<p class="restore-warning">চালিয়ে গেলে এই ডিভাইসের বর্তমান তথ্য সম্পূর্ণভাবে এই ব্যাকআপের তথ্য দিয়ে বদলে যাবে।</p>' +
+      (skipped ? '<p class="restore-preview-skipped">' + bn(skipped) + 'টি রেকর্ড কোনো স্টুডেন্টের সঙ্গে মেলেনি, তাই restore হবে না।</p>' : '') +
+      '<div class="restore-preview-actions">' +
+        '<button class="btn ghost" data-act="cancel-restore">বাতিল</button>' +
+        '<button class="btn primary" data-act="confirm-restore">ডেটা ফিরিয়ে আনুন</button>' +
+      '</div>' +
+    '</section>' +
+  '</div>';
 }
 
 function vLedger(id) {
@@ -1012,63 +1169,63 @@ function vLedger(id) {
   const phone = s.gphone || s.phone;
   const wa = phone ? waLink(phone, 'আসসালামু আলাইকুম, ' + s.name + '-এর বিষয়ে যোগাযোগ করছি।') : null;
 
-  return '<div class="modal-overlay no-print" data-act="close-ledger">' +
-    '<div class="modal">' +
-      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;border-bottom:1px solid var(--bd);padding-bottom:10px">' +
-        '<h2 style="margin:0;font-size:18px">' + esc(s.name) + ' এর খাতা</h2>' +
+  return '<div class="modal-overlay no-print ledger-overlay" data-act="close-ledger">' +
+    '<div class="modal ledger-modal">' +
+      '<div class="ledger-head">' +
+        '<h2>' + esc(s.name) + ' এর খাতা</h2>' +
         '<button class="btn sm ghost" data-act="close-ledger">✕ বন্ধ</button>' +
       '</div>' +
-      '<div class="two" style="margin-bottom:12px">' +
-        '<div><small class="mu">ক্লাস ও বিষয়</small><div><b>' + esc([s.cls, s.subject].filter(Boolean).join(', ') || 'সাধারণ') + '</b></div></div>' +
-        '<div><small class="mu">মাসিক ফি</small><div><b>' + taka(s.fee) + '</b></div></div>' +
+      '<div class="two ledger-meta-grid">' +
+        '<div class="ledger-meta"><small class="mu">ক্লাস ও বিষয়</small><div><b>' + esc([s.cls, s.subject].filter(Boolean).join(', ') || 'সাধারণ') + '</b></div></div>' +
+        '<div class="ledger-meta"><small class="mu">মাসিক ফি</small><div><b>' + taka(s.fee) + '</b></div></div>' +
       '</div>' +
-      ((s.batch || sched) ? '<div class="two" style="margin-bottom:12px">' +
-        '<div><small class="mu">ব্যাচ</small><div>' + esc(s.batch || 'উল্লেখ নেই') + '</div></div>' +
-        '<div><small class="mu">রুটিন ও সময়</small><div>' + esc(sched || 'উল্লেখ নেই') + '</div></div>' +
+      ((s.batch || sched) ? '<div class="two ledger-meta-grid">' +
+        '<div class="ledger-meta"><small class="mu">ব্যাচ</small><div>' + esc(s.batch || 'উল্লেখ নেই') + '</div></div>' +
+        '<div class="ledger-meta"><small class="mu">রুটিন ও সময়</small><div>' + esc(sched || 'উল্লেখ নেই') + '</div></div>' +
       '</div>' : '') +
-      '<div class="two" style="margin-bottom:12px">' +
-        '<div><small class="mu">শুরুর তারিখ</small><div>' + esc(bn(s.joinDate || '')) + ' (' + bn(days) + ' দিন)</div></div>' +
-        '<div><small class="mu">বর্তমান অবস্থা</small><div>' + (s.active ? '<span class="pill ok">পড়ছে</span>' : '<span class="pill neutral">পড়া বন্ধ</span>') +
+      '<div class="two ledger-meta-grid">' +
+        '<div class="ledger-meta"><small class="mu">শুরুর তারিখ</small><div>' + esc(bn(s.joinDate || '')) + ' (' + bn(days) + ' দিন)</div></div>' +
+        '<div class="ledger-meta"><small class="mu">বর্তমান অবস্থা</small><div>' + (s.active ? '<span class="pill ok">পড়ছে</span>' : '<span class="pill neutral">পড়া বন্ধ</span>') +
         (cyc ? ' <span class="pill ' + (cyc.ready ? 'warn' : 'neutral') + '">ক্লাস ' + bn(cyc.done) + '/' + bn(cyc.target) + '</span>' : '') + '</div></div>' +
       '</div>' +
-      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;background:var(--bg);border:1px solid var(--bd);border-radius:var(--radius);margin-bottom:14px">' +
+      '<div class="ledger-due ' + (curDue > 0 ? 'due' : 'paid') + '">' +
         '<span style="font-size:13.5px"><b>এ মাসের বেতন (' + bn(curM) + '):</b> ' +
           (curDue > 0 ? '<span class="pill no">বাকি ' + taka(curDue) + '</span>' : '<span class="pill ok">পরিশোধিত ✓</span>') +
         '</span>' +
         (curDue > 0 ? '<button class="btn sm primary" data-act="goto-pay" data-month="' + esc(curM) + '">জমা নিন</button>' : '') +
       '</div>' +
-      '<div style="margin-bottom:16px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+      '<div class="ledger-contacts">' +
         (s.phone ? '<a class="tel-link" href="tel:' + esc(s.phone) + '">📞 ছাত্র: ' + esc(s.phone) + '</a>' : '') +
         (s.gphone ? '<a class="tel-link" href="tel:' + esc(s.gphone) + '">📞 অভিভাবক: ' + esc(s.gphone) + '</a>' : '') +
         (wa ? '<a class="btn sm wa" target="_blank" href="' + wa + '">WhatsApp</a>' : '') +
       '</div>' +
-      '<div class="stats" style="margin-bottom:16px">' +
-        '<div class="stat"><small>মোট হাজিরা</small><b>' + bn(pCount) + ' দিন</b><span style="font-size:12px;color:var(--mu)">অনুপস্থিত ' + bn(aCount) + ' (' + bn(attRate) + '%)</span></div>' +
-        '<div class="stat"><small>মোট পরিশোধ</small><b class="ok">' + taka(totalPaid) + '</b><span style="font-size:12px;color:var(--mu)">' + bn(pays.length) + ' বার জমা</span></div>' +
-        '<div class="stat"><small>মোট পরীক্ষা</small><b>' + bn(exams.length) + ' টি</b><span style="font-size:12px;color:var(--mu)">' + (exams.length ? 'সর্বশেষ ' + bn(Math.round((exams[0].marks / exams[0].total) * 100)) + '%' : 'তথ্য নেই') + '</span></div>' +
+      '<div class="stats ledger-stats">' +
+        '<div class="stat ledger-stat"><small>মোট হাজিরা</small><b>' + bn(pCount) + ' দিন</b><span>অনুপস্থিত ' + bn(aCount) + ' (' + bn(attRate) + '%)</span></div>' +
+        '<div class="stat ledger-stat"><small>মোট পরিশোধ</small><b class="ok">' + taka(totalPaid) + '</b><span>' + bn(pays.length) + ' বার জমা</span></div>' +
+        '<div class="stat ledger-stat"><small>মোট পরীক্ষা</small><b>' + bn(exams.length) + ' টি</b><span>' + (exams.length ? 'সর্বশেষ ' + bn(Math.round((exams[0].marks / exams[0].total) * 100)) + '%' : 'তথ্য নেই') + '</span></div>' +
       '</div>' +
-      '<div style="display:flex;justify-content:space-between;align-items:center;margin:16px 0 8px">' +
-        '<h2 style="font-size:15px;margin:0">পড়ার নোট ও হোমওয়ার্ক</h2>' +
+      '<div class="ledger-section-heading">' +
+        '<h2>পড়ার নোট ও হোমওয়ার্ক</h2>' +
         '<span class="acts" style="gap:6px">' +
           (s.note && phone ? '<a class="btn sm wa" target="_blank" href="' + waLink(phone, 'আসসালামু আলাইকুম। ' + s.name + '-এর পড়া ও হোমওয়ার্ক' + (s.noteDate ? ' (' + bn(s.noteDate) + ')' : '') + ':\n' + s.note) + '">পাঠান</a>' : '') +
           '<button class="btn sm ' + (noteFormOpen ? 'ghost' : 'primary') + '" data-act="toggle-note-form">' + (noteFormOpen ? 'বাতিল' : (s.note ? 'বদলান' : '+ নোট লিখুন')) + '</button>' +
         '</span>' +
       '</div>' +
-      (noteFormOpen ? '<form id="nf" data-id="' + esc(s.id) + '" autocomplete="off" style="background:var(--bg);border:1px solid var(--bd);border-radius:var(--radius);padding:12px;margin-bottom:12px">' +
+      (noteFormOpen ? '<form id="nf" class="ledger-form" data-id="' + esc(s.id) + '" autocomplete="off">' +
         '<label>আজকের পড়া / হোমওয়ার্ক<textarea name="note" rows="3" maxlength="400" placeholder="যেমন: অনুশীলনী ৩.২ এর ১-১০ নং অংক করা">' + esc(s.note || '') + '</textarea></label>' +
         '<button class="btn sm primary" type="submit">নোট সেভ করুন</button>' +
       '</form>' : '') +
-      '<div style="border:1px solid var(--bd);border-radius:var(--radius);padding:8px 10px;margin-bottom:14px;background:var(--bg);font-size:14px">' +
+      '<div class="ledger-note-box">' +
         (s.note ? '<div style="white-space:pre-wrap">' + esc(s.note) + '</div>' + (s.noteDate ? '<small class="mu" style="display:block;margin-top:4px">আপডেট: ' + esc(bn(s.noteDate)) + '</small>' : '') : empty('কোনো পড়ার নোট বা হোমওয়ার্ক লেখা হয়নি।')) +
         ((Array.isArray(s.notes) && s.notes.length > 1) ? '<details style="margin-top:8px;border-top:1px solid var(--bd);padding-top:6px"><summary class="mu" style="cursor:pointer;font-size:12.5px">আগের নোটসমূহ (' + bn(s.notes.length - 1) + ')</summary>' +
           s.notes.slice(1).map(n => '<div style="margin-top:6px;font-size:13px;border-left:2px solid var(--bd);padding-left:8px"><div>' + esc(n.text) + '</div>' + (n.date ? '<small class="mu">' + esc(bn(n.date)) + '</small>' : '') + '</div>').join('') +
         '</details>' : '') +
       '</div>' +
-      '<div style="display:flex;justify-content:space-between;align-items:center;margin:16px 0 8px">' +
-        '<h2 style="font-size:15px;margin:0">পরীক্ষা ও রেজাল্ট</h2>' +
+      '<div class="ledger-section-heading">' +
+        '<h2>পরীক্ষা ও রেজাল্ট</h2>' +
         '<button class="btn sm ' + (examFormOpen ? 'ghost' : 'primary') + '" data-act="toggle-exam-form">' + (examFormOpen ? 'বাতিল' : '+ নম্বর যোগ') + '</button>' +
       '</div>' +
-      (examFormOpen ? '<form id="ef" data-id="' + esc(s.id) + '" autocomplete="off" style="background:var(--bg);border:1px solid var(--bd);border-radius:var(--radius);padding:12px;margin-bottom:12px">' +
+      (examFormOpen ? '<form id="ef" class="ledger-form" data-id="' + esc(s.id) + '" autocomplete="off">' +
         '<label>পরীক্ষার নাম / বিষয়<input name="title" required maxlength="60" placeholder="যেমন: অধ্যায় ৩ টেস্ট"></label>' +
         '<div class="two">' +
           '<label>প্রাপ্ত নম্বর<input name="marks" type="number" min="0" step="any" inputmode="decimal" required placeholder="যেমন: ১৮"></label>' +
@@ -1077,7 +1234,7 @@ function vLedger(id) {
         '<label>তারিখ<input name="date" type="date" max="' + today() + '" required value="' + today() + '"></label>' +
         '<button class="btn sm primary" type="submit">নম্বর সেভ করুন</button>' +
       '</form>' : '') +
-      '<div style="max-height:160px;overflow-y:auto;border:1px solid var(--bd);border-radius:var(--radius);padding:4px 10px;margin-bottom:14px">' +
+      '<div class="ledger-history-list">' +
         (exams.length ? exams.map(ex => {
           const pct = Math.round((ex.marks / ex.total) * 100);
           const waRes = phone ? waLink(phone, 'আসসালামু আলাইকুম। ' + s.name + ' গত ' + bn(ex.date) + ' তারিখের "' + ex.title + '" পরীক্ষায় ' + bn(ex.total) + '-এর মধ্যে ' + bn(ex.marks) + ' (' + bn(pct) + '%) নম্বর পেয়েছে।') : null;
@@ -1087,13 +1244,13 @@ function vLedger(id) {
             '<button class="btn sm danger" data-act="delexam" data-id="' + esc(ex.id) + '">মুছুন</button></span></div>';
         }).join('') : empty('এখনো কোনো পরীক্ষার নম্বর যোগ করা হয়নি।')) +
       '</div>' +
-      '<h2 style="font-size:15px;margin:16px 0 8px">পেমেন্টের ইতিহাস</h2>' +
-      '<div style="max-height:160px;overflow-y:auto;border:1px solid var(--bd);border-radius:var(--radius);padding:4px 10px;margin-bottom:14px">' +
+      '<h2 class="ledger-history-title">পেমেন্টের ইতিহাস</h2>' +
+      '<div class="ledger-history-list">' +
         (pays.length ? pays.map(p => '<div class="line" style="padding:8px 0"><span>' + esc(bn(p.paidAt)) + ' (' + esc(bn(p.month)) + ')<small>' + esc(p.method || 'ক্যাশ') + '</small></span>' +
           '<span class="acts"><b>' + taka(p.amount) + '</b><button class="btn sm ghost" data-act="receipt" data-id="' + esc(p.id) + '">রসিদ</button></span></div>').join('') : empty('এখনো কোনো পেমেন্ট রেকর্ড নেই।')) +
       '</div>' +
-      '<h2 style="font-size:15px;margin:16px 0 8px">সাম্প্রতিক হাজিরা</h2>' +
-      '<div style="max-height:140px;overflow-y:auto;border:1px solid var(--bd);border-radius:var(--radius);padding:4px 10px">' +
+      '<h2 class="ledger-history-title">সাম্প্রতিক হাজিরা</h2>' +
+      '<div class="ledger-history-list compact">' +
         (atts.length ? atts.slice(0, 15).map(a => '<div class="line" style="padding:6px 0"><span>' + esc(bn(a.date)) + '</span>' +
           '<span class="pill ' + (a.status === 'p' ? 'ok' : 'no') + '">' + (a.status === 'p' ? 'উপস্থিত' : 'অনুপস্থিত') + '</span></div>').join('') : empty('কোনো হাজিরার রেকর্ড নেই।')) +
       '</div>' +
@@ -1118,21 +1275,24 @@ function vReceipt(id) {
   const wa = phone ? waLink(phone, text) : null;
 
   return '<div class="modal-overlay receipt-overlay" data-act="close-receipt">' +
-    '<div class="modal" style="max-width:400px">' +
-      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;border-bottom:1px solid var(--bd);padding-bottom:10px">' +
-        '<h2 style="margin:0;font-size:17px">মানি রসিদ</h2>' +
+    '<div class="modal receipt-modal">' +
+      '<div class="receipt-head">' +
+        '<h2>মানি রসিদ</h2>' +
         '<button class="btn sm ghost no-print" data-act="close-receipt">✕ বন্ধ</button>' +
       '</div>' +
-      '<div class="receipt-box" style="background:var(--bg);border:1px dashed var(--bd);border-radius:var(--radius);padding:14px;font-family:monospace;font-size:14px;line-height:1.7;margin-bottom:14px">' +
-        '<div style="font-weight:700;margin-bottom:6px;color:var(--ac)">' + esc(tName) + '</div>' +
-        '<div><b>শিক্ষার্থী:</b> ' + esc(sName) + '</div>' +
-        (s && s.cls ? '<div><b>ক্লাস:</b> ' + esc(s.cls) + '</div>' : '') +
-        '<div><b>মাস:</b> ' + esc(bn(p.month)) + '</div>' +
-        '<div><b>জমার তারিখ:</b> ' + esc(bn(p.paidAt)) + '</div>' +
-        '<div><b>পেমেন্ট মেথড:</b> ' + esc(p.method || 'ক্যাশ') + '</div>' +
-        '<div style="font-size:18px;margin-top:8px;border-top:1px solid var(--bd);padding-top:6px"><b class="ok">আদায়: ' + taka(p.amount) + '</b></div>' +
+      '<div class="receipt-box">' +
+        '<div class="receipt-brand"><span class="receipt-symbol" aria-hidden="true">৳</span><div><b>' + esc(tName) + '</b><small>টিউশন ফি রসিদ</small></div><span class="receipt-status">পরিশোধিত</span></div>' +
+        '<div class="receipt-details">' +
+          '<div class="receipt-detail"><span>শিক্ষার্থী</span><b>' + esc(sName) + '</b></div>' +
+          (s && s.cls ? '<div class="receipt-detail"><span>ক্লাস</span><b>' + esc(s.cls) + '</b></div>' : '') +
+          '<div class="receipt-detail"><span>মাস</span><b>' + esc(bn(p.month)) + '</b></div>' +
+          '<div class="receipt-detail"><span>জমার তারিখ</span><b>' + esc(bn(p.paidAt)) + '</b></div>' +
+          '<div class="receipt-detail"><span>পেমেন্ট মেথড</span><b>' + esc(p.method || 'ক্যাশ') + '</b></div>' +
+        '</div>' +
+        '<div class="receipt-amount"><span>গৃহীত টাকা</span><b>' + taka(p.amount) + '</b></div>' +
+        '<p class="receipt-thanks">পেমেন্টের জন্য ধন্যবাদ।</p>' +
       '</div>' +
-      '<div class="acts no-print">' +
+      '<div class="acts no-print receipt-actions">' +
         (wa ? '<a class="btn sm wa" target="_blank" href="' + wa + '">WhatsApp</a>' : '') +
         '<button class="btn sm primary" data-act="copy-receipt" data-text="' + esc(text) + '">কপি রসিদ</button>' +
         '<button class="btn sm ghost" onclick="window.print()">প্রিন্ট</button>' +
@@ -1219,6 +1379,7 @@ function render() {
   if (document.body) {
     document.body.classList.toggle('is-locked', appLocked);
     document.body.classList.toggle('has-receipt', !appLocked && Boolean(receiptId));
+    document.body.classList.toggle('is-dashboard', !appLocked && tab === 'dash');
   }
   const hl = $('#hdr-lock');
   if (hl) hl.hidden = !hasPin || appLocked;
@@ -1234,7 +1395,8 @@ function render() {
   $('#view').innerHTML = { dash: vDash, stu: vStu, att: vAtt, pay: vPay, bak: vBak }[tab]() +
     (batchExamOpen ? vBatchExam() : '') +
     (ledgerId ? vLedger(ledgerId) : '') +
-    (receiptId ? vReceipt(receiptId) : '');
+    (receiptId ? vReceipt(receiptId) : '') +
+    (pendingBackup ? vRestorePreview() : '');
 }
 
 /* ---------- events ---------- */
@@ -1245,7 +1407,8 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (e.key !== 'Escape') return;
-  if (receiptId) { receiptId = null; render(); }
+  if (pendingBackup) { pendingBackup = null; render(); }
+  else if (receiptId) { receiptId = null; render(); }
   else if (ledgerId) { ledgerId = null; examFormOpen = false; noteFormOpen = false; render(); }
   else if (batchExamOpen) { batchExamOpen = false; render(); }
 });
@@ -1275,7 +1438,19 @@ document.addEventListener('click', safe(async e => {
   if (!t) return;
   const act = t.dataset.act, id = t.dataset.id;
     if (t.classList.contains('modal-overlay') && e.target !== t) return;
-  if (act === 'pin-digit') {
+  if (act === 'cancel-restore') {
+    pendingBackup = null;
+    render();
+  }
+  else if (act === 'confirm-restore') {
+    if (!pendingBackup) return;
+    if (!confirm('বর্তমান সব ডেটা ব্যাকআপের ডেটা দিয়ে বদলে যাবে। নিশ্চিত?')) return;
+    await importAll(pendingBackup.data);
+    pendingBackup = null;
+    await load();
+    toast('ডেটা ফিরিয়ে আনা হয়েছে');
+  }
+  else if (act === 'pin-digit') {
     submitPinDigit(t.dataset.d);
     return;
   }
@@ -1570,7 +1745,8 @@ document.addEventListener('click', safe(async e => {
     await load();
     toast('হাজিরা মুছে ফেলা হয়েছে');
   } else if (act === 'pay') {
-    const row = t.closest('.row');
+    if (t.disabled) return;
+    const row = t.closest('.pay-card');
     const amt = Number(enDigits(row.querySelector('input[type=number]').value));
     const method = row.querySelector('.pay-method') ? row.querySelector('.pay-method').value : 'ক্যাশ';
     const pdate = row.querySelector('.pay-date') && row.querySelector('.pay-date').value ? row.querySelector('.pay-date').value : today();
@@ -1599,30 +1775,42 @@ document.addEventListener('click', safe(async e => {
       return toast('বাকি টাকার বেশি জমা নেওয়া যাবে না');
     }
 
-    await put('payments', {
-      id: uid(),
-      studentId,
-      month: payMonth,
-      amount: amt,
-      method,
-      paidAt: pdate
-    });
-
-    await load();
-    toast('জমা হয়েছে');
+    t.disabled = true;
+    try {
+      await recordPayment({
+        id: uid(),
+        studentId,
+        month: payMonth,
+        amount: amt,
+        method,
+        paidAt: pdate
+      });
+      await load();
+      toast('জমা হয়েছে');
+    } finally {
+      if (t.isConnected) t.disabled = false;
+    }
   } else if (act === 'delpay') {
     if (!confirm('এই জমার হিসাবটি মুছবেন?')) return;
     await del('payments', id); await load();
   } else if (act === 'exp') {
     const file = new File([backupHtml()], 'tuition-backup-' + today() + '.html', { type: 'text/html' });
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: 'টিউশন ব্যাকআপ' }); markBackup(); render(); toast('ব্যাকআপ সেভ হয়েছে'); return; }
+      try {
+        await navigator.share({ files: [file], title: 'টিউশন ব্যাকআপ' });
+        const marked = markBackup();
+        render();
+        toast(marked ? 'ব্যাকআপ সেভ হয়েছে' : 'ব্যাকআপ হয়েছে, তবে শেষ ব্যাকআপের তারিখ সেভ হয়নি');
+        return;
+      }
       catch (err) { if (err && err.name === 'AbortError') return; }
     }
     const url = URL.createObjectURL(file);
     const a = document.createElement('a'); a.href = url; a.download = file.name;
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
-    markBackup(); render(); toast('ব্যাকআপ ডাউনলোড হচ্ছে');
+    const marked = markBackup();
+    render();
+    toast(marked ? 'ব্যাকআপ ডাউনলোড হচ্ছে' : 'ব্যাকআপ তৈরি হয়েছে, তবে শেষ ব্যাকআপের তারিখ সেভ হয়নি');
   } else if (act === 'share-bak-wa') {
     await shareBackupWhatsApp();
   } else if (act === 'share-report-wa') {
@@ -1640,7 +1828,7 @@ document.addEventListener('submit', safe(async e => {
   if (e.target.id === 'tf') {
     e.preventDefault();
     const name = String(new FormData(e.target).get('tutorName') || '').trim();
-    setTutorName(name);
+    if (!setTutorName(name)) return toast('প্রোফাইল নাম সেভ করা যায়নি। ব্রাউজার স্টোরেজ পরীক্ষা করুন।');
     render();
     toast(name ? 'প্রোফাইল নাম সেভ হয়েছে' : 'প্রোফাইল নাম মুছে ফেলা হয়েছে');
     return;
@@ -1678,7 +1866,7 @@ document.addEventListener('submit', safe(async e => {
     e.preventDefault();
     const pin = enDigits(String(new FormData(e.target).get('pin') || '').trim());
     if (!/^\d{4}$/.test(pin)) return toast('৪ সংখ্যার সঠিক পিন দিন');
-    setStoredPin(hashPin(pin));
+    if (!setStoredPin(hashPin(pin))) return toast('পিন সেভ করা যায়নি। ব্রাউজার স্টোরেজ পরীক্ষা করুন।');
     pinOffOpen = false;
     render();
     toast('পিন লক চালু হয়েছে');
@@ -1688,7 +1876,7 @@ document.addEventListener('submit', safe(async e => {
     e.preventDefault();
     const pin = enDigits(String(new FormData(e.target).get('pin') || '').trim());
     if (hashPin(pin) !== getStoredPin()) return toast('বর্তমান পিন মেলেনি');
-    setStoredPin('');
+    if (!setStoredPin('')) return toast('পিন বন্ধ করা যায়নি। ব্রাউজার স্টোরেজ পরীক্ষা করুন।');
     pinOffOpen = false;
     appLocked = false;
     render();
@@ -1796,10 +1984,14 @@ document.addEventListener('change', safe(async e => {
   else if (t.id === 'payinact') { payShowInactive = t.checked; render(); }
   else if (t.id === 'imp') {
     const file = t.files[0]; if (!file) return;
-    let d; try { d = await readBackup(file); } catch (x) { t.value = ''; throw new Error('ফাইলটি পড়া যায়নি'); }
-    if (!confirm('বর্তমান সব ডেটা মুছে ব্যাকআপের ডেটা বসবে। নিশ্চিত?')) { t.value = ''; return; }
-    try { await importAll(d); } finally { t.value = ''; }
-    await load(); toast('ডেটা ফিরিয়ে আনা হয়েছে');
+    try {
+      let d;
+      try { d = await readBackup(file); } catch (x) { throw new Error('ফাইলটি পড়া যায়নি'); }
+      pendingBackup = { fileName: file.name, data: prepareBackup(d) };
+      render();
+    } finally {
+      t.value = '';
+    }
   }
 }));
 
@@ -1825,9 +2017,10 @@ async function shareFileViaWhatsApp(file) {
     try {
       await navigator.share({ files: [file], title: 'টিউশন ব্যাকআপ' });
       toast('ফাইল শেয়ার করা হয়েছে');
-      return;
+      return true;
     } catch (err) {
-      if (err.name !== 'AbortError') console.error(err);
+      if (err.name === 'AbortError') return false;
+      console.error(err);
     }
   }
   const url = URL.createObjectURL(file);
@@ -1836,13 +2029,14 @@ async function shareFileViaWhatsApp(file) {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   toast('ফাইল ডাউনলোড হয়েছে — হোয়াটসঅ্যাপে অটাচ করে পাঠান');
+  return true;
 }
 
 async function shareBackupWhatsApp() {
   const html = backupHtml();
   const file = new File([html], 'tuition-backup-' + today() + '.html', { type: 'text/html' });
-  await shareFileViaWhatsApp(file);
-  markBackup();
+  const saved = await shareFileViaWhatsApp(file);
+  if (saved && !markBackup()) toast('ব্যাকআপ হয়েছে, তবে শেষ ব্যাকআপের তারিখ সেভ হয়নি');
 }
 
 async function shareReportWhatsApp(m = repMonth) {
@@ -1864,7 +2058,10 @@ async function shareReportWhatsApp(m = repMonth) {
 if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
   addEventListener('load', () => {
     const hadCtrl = Boolean(navigator.serviceWorker.controller);
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    navigator.serviceWorker.register('sw.js').catch(err => {
+      console.error(err);
+      toast('অফলাইন সাপোর্ট আপডেট করা যায়নি');
+    });
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       if (hadCtrl) toast('নতুন আপডেট ইনস্টল হয়েছে — রিফ্রেশ করুন');
     });
