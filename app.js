@@ -666,7 +666,7 @@ function vStu() {
     (isFormVisible ?
       '<section class="blk" style="border-color:var(--ac);box-shadow:0 0 0 1px var(--ac)">' +
         '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">' +
-          '<h2 style="margin:0;color:var(--ac)">' + (editId ? '✏️ স্টুডেন্টের তথ্য বদলান' : '➕ নতুন স্টুডেন্ট যোগ করুন') + '</h2>' +
+          '<h2 style="margin:0;color:var(--ac-text)">' + (editId ? '✏️ স্টুডেন্টের তথ্য বদলান' : '➕ নতুন স্টুডেন্ট যোগ করুন') + '</h2>' +
           '<button class="btn sm ghost" data-act="cancel">বাতিল</button>' +
         '</div>' +
         '<form id="sf" autocomplete="off">' +
@@ -870,7 +870,7 @@ function vPay() {
     '<div class="pay-progress" style="margin-bottom:16px">' +
       '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">' +
         '<span style="font-size:13px;font-weight:600;color:var(--tx)">আদায়ের অগ্রগতি</span>' +
-        '<span style="font-size:13px;font-weight:800;color:var(--ac)">' + bn(pct) + '%</span>' +
+        '<span style="font-size:13px;font-weight:800;color:var(--ac-text)">' + bn(pct) + '%</span>' +
       '</div>' +
       '<div class="progress-track" style="height:8px;background:var(--bd);border-radius:999px;overflow:hidden">' +
         '<div class="progress-fill" style="width:' + pct + '%;background:linear-gradient(90deg,var(--ok),var(--hl));height:100%;border-radius:999px;transition:width 0.5s ease"></div>' +
