@@ -823,6 +823,17 @@ nav button:active { transform: scale(0.95); }
   .modal .stat { padding: 8px; }
   .modal .stat b { font-size: 14px; }
 }
+.payment-image-modal { max-width: 700px; }
+.payment-image-preview {
+  display: block;
+  width: 100%;
+  max-height: 62vh;
+  object-fit: contain;
+  object-position: top center;
+  border: 1px solid var(--bd);
+  border-radius: var(--radius);
+  background: #fff;
+}
 @keyframes fadeIn {
   from { opacity: 0; }
   to { opacity: 1; }
@@ -945,8 +956,13 @@ nav button:active { transform: scale(0.95); }
   #print-area table { border-collapse: collapse; width: 100%; margin-top: 8px; }
   #print-area th, #print-area td { border: 1px solid #999; padding: 6px 8px; text-align: left; font-size: 13px; }
   #print-area th { background: #eee; }
+  #print-area thead { display: table-header-group; }
+  #print-area tfoot { display: table-row-group; }
+  #print-area tr { break-inside: avoid; page-break-inside: avoid; }
   #print-area h1 { font-size: 18px; margin: 0 0 6px; }
   #print-area h2 { font-size: 15px; margin: 14px 0 6px; }
+  #print-area h1, #print-area h2 { break-after: avoid; page-break-after: avoid; }
+  #print-area .print-summary th { white-space: nowrap; }
   body.has-receipt #view > :not(.receipt-overlay) {
     display: none !important;
   }
@@ -1199,7 +1215,7 @@ nav button:active { transform: scale(0.95); }
 .pay-history, .pay-expenses {
   margin-top: 12px;
 }
-.pay-students {
+section.blk.pay-students {
   margin: 12px 0 0;
   padding: 0;
   border: 0;
@@ -1240,25 +1256,20 @@ nav button:active { transform: scale(0.95); }
   padding-top: 12px;
 }
 
-.pay-card {
-  background: var(--sf);
-  border: 1px solid var(--bd);
-  border-radius: var(--radius-lg);
+.pay-student-card {
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--bd);
+  border-radius: 0;
   overflow: hidden;
-  margin-bottom: 10px;
-  box-shadow: var(--card-shadow);
-  transition: transform 0.15s ease, border-color 0.15s ease;
+  margin-bottom: 0;
 }
-.pay-card:hover {
-  transform: translateY(-2px);
-  border-color: var(--ac);
-}
+.pay-student-card:last-child { border-bottom: 0; }
 .pay-card-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--bd);
+  padding: 14px 12px 8px;
 }
 .pay-card-head > div:first-child {
   flex: 1;
@@ -1287,7 +1298,7 @@ nav button:active { transform: scale(0.95); }
 }
 .pay-status .btn.sm { font-size: 12px; padding: 6px 10px; }
 .pay-card-body {
-  padding: 12px 14px 14px;
+  padding: 4px 12px 14px;
   background: transparent;
 }
 .pay-input-row {
@@ -1356,16 +1367,6 @@ nav button:active { transform: scale(0.95); }
 
 /* ===== Payment Banner & Progress ===== */
 .pay-banner { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 16px; }
-.pay-card {
-  background: var(--sf);
-  border: 1px solid var(--bd);
-  border-radius: var(--radius-lg);
-  padding: 16px 12px;
-  text-align: center;
-  box-shadow: var(--card-shadow);
-  transition: transform 0.2s ease, box-shadow 0.2s ease;
-}
-.pay-card:hover { transform: translateY(-3px); box-shadow: var(--modal-shadow); }
 .pay-stat-card {
   background: var(--sf);
   border: 1px solid var(--bd);
@@ -1403,14 +1404,6 @@ nav button:active { transform: scale(0.95); }
   display: block;
   overflow-wrap: anywhere;
 }
-.pay-card.due .pay-card-value { color: var(--no); }
-.pay-card.coll .pay-card-value { color: var(--ok); }
-.pay-card.warn .pay-card-value { color: var(--no); }
-.pay-card.ok .pay-card-value { color: var(--ok); }
-.pay-card.exp .pay-card-value { color: var(--warn); }
-.pay-card.net.ok .pay-card-value { color: var(--ok); }
-.pay-card.net.no .pay-card-value { color: var(--no); }
-
 .pay-progress { margin-bottom: 16px; }
 .progress-track {
   height: 8px;
@@ -1426,6 +1419,14 @@ nav button:active { transform: scale(0.95); }
 }
 
 @media (max-width: 540px) {
+  section.blk.pay-summary {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    margin-bottom: 0;
+  }
+  .pay-summary > h2 { margin: 4px 2px 10px !important; }
   .pay-card-value { font-size: 18px; }
   .pay-stat-card .pay-card-value { font-size: 18px; }
   .pay-overview .pay-banner {
@@ -1444,7 +1445,7 @@ nav button:active { transform: scale(0.95); }
     gap: 8px;
   }
   .pay-overview .pay-card-label { margin-bottom: 0; }
-  .pay-card-head { padding: 12px; gap: 10px; align-items: flex-start; }
+  .pay-card-head { padding: 12px 8px 8px; gap: 10px; align-items: flex-start; }
   .pay-status { flex-shrink: 0; }
   .pay-input-row {
     display: grid;
@@ -1455,14 +1456,12 @@ nav button:active { transform: scale(0.95); }
   .pay-input-row input[type="date"],
   .pay-input-row .btn { grid-column: 1 / -1; width: 100%; min-width: 0; }
   .pay-tools .btn { flex: 1 1 calc(50% - 8px); justify-content: center; }
-  .pay-tools .btn:last-child { flex-basis: 100%; }
 }
 .stat-card { border-radius: var(--radius-lg); }
 .pay-overview { border-radius: var(--radius-lg); }
 .pay-overview { box-shadow: var(--card-shadow); }
 .stu-card { box-shadow: var(--card-shadow); }
-.stu-card:hover,
-.pay-card:hover {
+.stu-card:hover {
   transform: translateY(-2px);
   box-shadow: 0 6px 16px color-mix(in srgb, var(--tx) 10%, transparent);
 }

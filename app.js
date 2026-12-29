@@ -32,8 +32,30 @@ const dayLabel = i => (WEEKDAYS.find(d => d.i === i) || {}).s || '';
 const daysLabel = arr => (Array.isArray(arr) && arr.length) ? WEEKDAYS.filter(d => arr.includes(d.i)).map(d => d.s).join('-') : '';
 const weekdayOf = dateStr => { const [y, m, d] = dateStr.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d)).getUTCDay(); };
 
+const APP_TABS = ['dash', 'stu', 'att', 'pay', 'bak'];
+const APP_TAB_SESSION_KEY = 'tuitionCurrentTab';
+function getSessionTab() {
+  try {
+    const saved = sessionStorage.getItem(APP_TAB_SESSION_KEY);
+    return APP_TABS.includes(saved) ? saved : 'dash';
+  } catch (e) {
+    console.error(e);
+    return 'dash';
+  }
+}
+function setSessionTab(value) {
+  if (!APP_TABS.includes(value)) return false;
+  try {
+    sessionStorage.setItem(APP_TAB_SESSION_KEY, value);
+    return true;
+  } catch (e) {
+    console.error(e);
+    return false;
+  }
+}
+
 let db, S = [], A = [], P = [], E = [], X = [];
-let tab = 'dash', editId = null, ledgerId = null, receiptId = null;
+let tab = getSessionTab(), editId = null, ledgerId = null, receiptId = null;
 let attDate = today(), attBatch = 'all', attRoutineOnly = false, attSummaryOpen = false;
 let payMonth = thisMonth(), repMonth = thisMonth();
 let stuSearch = '', paySearch = '', stuFilter = 'all', stuFormOpen = false, examFormOpen = false, expFormOpen = false, noteFormOpen = false;
@@ -41,6 +63,7 @@ let payShowInactive = false, payOverviewOpen = true, repOpen = false, dataOpen =
 let pinInput = '', pinErr = false, pinIntroDone = false, pinOffOpen = false, bakAlertDismissed = false;
 let batchExamOpen = false, batchExamBatch = 'all';
 let pendingBackup = null;
+let paymentReportImage = null, paymentReportImageUrl = '', paymentReportImageBusy = false;
 
 function getTutorName() {
   try { return (localStorage.getItem('tutorName') || '').trim(); } catch (e) { return ''; }
@@ -79,7 +102,26 @@ function setStoredPin(hash) {
     return false;
   }
 }
-let appLocked = Boolean(getStoredPin());
+const PIN_SESSION_KEY = 'tuitionPinUnlocked';
+function isPinSessionUnlocked() {
+  const pin = getStoredPin();
+  if (!pin) return false;
+  try { return sessionStorage.getItem(PIN_SESSION_KEY) === pin; } catch (e) {
+    console.error(e);
+    return false;
+  }
+}
+function setPinSessionUnlocked(unlocked) {
+  try {
+    if (unlocked) sessionStorage.setItem(PIN_SESSION_KEY, getStoredPin());
+    else sessionStorage.removeItem(PIN_SESSION_KEY);
+    return true;
+  } catch (e) {
+    console.error(e);
+    return false;
+  }
+}
+let appLocked = Boolean(getStoredPin()) && !isPinSessionUnlocked();
 
 const toast = m => { const t = $('#toast'); t.textContent = m; t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => { t.hidden = true; }, 2400); };
 const safe = fn => async (...a) => { try { await fn(...a); } catch (err) { console.error(err); toast('সমস্যা হয়েছে: ' + ((err && err.message) || err)); } };
@@ -298,17 +340,6 @@ function printSection(title, html) {
   const tName = getTutorName();
   const hdr = (tName ? '<div style="font-size:13px;color:#555;font-weight:700">' + esc(tName) + '</div>' : '') +
     '<h1>' + esc(title) + '</h1><small>তারিখ: ' + bn(today()) + '</small>';
-  const isStandalone = window.matchMedia && window.matchMedia('(display-mode: standalone)').matches;
-  const win = !isStandalone ? window.open('', '', 'width=800,height=800') : null;
-  if (win && win.document) {
-    win.document.write('<!doctype html><html lang="bn"><head><meta charset="utf-8"><title>' + esc(title) + '</title>' +
-      '<style>body{font:14px/1.6 system-ui,sans-serif;padding:16px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #999;padding:5px 7px;text-align:left;font-size:12px}th{background:#eee}h1{font-size:18px;margin:2px 0 6px}h2{font-size:15px;margin:14px 0 6px}small{color:#666}</style></head><body>' +
-      hdr + html + '</body></html>');
-    win.document.close();
-    win.focus();
-    setTimeout(() => { win.print(); }, 350);
-    return;
-  }
   const pa = $('#print-area');
   if (!pa) return window.print();
   pa.innerHTML = hdr + html;
@@ -320,8 +351,11 @@ function printSection(title, html) {
   };
   window.addEventListener('afterprint', cleanup);
   setTimeout(() => {
-    window.print();
-    setTimeout(cleanup, 1000);
+    try { window.print(); } catch (err) {
+      cleanup();
+      console.error(err);
+      toast('প্রিন্ট চালু করা যায়নি');
+    }
   }, 100);
 }
 
@@ -802,7 +836,7 @@ function payListHtml() {
     const statusCls = due > 0 ? 'no' : due < 0 ? 'warn' : 'ok';
     const statusTxt = due > 0 ? 'বাকি ' + taka(due) : due < 0 ? 'বেশি ' + taka(-due) : 'পরিশোধিত ✓';
 
-    return '<div class="pay-card" data-id="' + esc(s.id) + '">' +
+    return '<div class="pay-student-card" data-id="' + esc(s.id) + '">' +
       '<div class="pay-card-head">' +
         '<div>' +
           '<div style="display:flex;align-items:center;gap:8px">' +
@@ -880,6 +914,7 @@ function vPay() {
       '<button class="btn sm ghost" data-act="exp-csv-pay">পেমেন্ট CSV</button>' +
       '<button class="btn sm ghost" data-act="exp-csv-exp">খরচ CSV</button>' +
       '<button class="btn sm ghost" data-act="print-pay">প্রিন্ট রিপোর্ট</button>' +
+      '<button class="btn sm primary" data-act="image-pay">রিপোর্ট ছবি</button>' +
     '</div>' +
 
 
@@ -939,6 +974,229 @@ function vPay() {
       '</div>'
     ).join('') + '</div>' : empty('এ মাসে কোনো খরচ লেখা হয়নি।')) +
   '</section>';
+}
+
+function paymentPrintReport(m) {
+  const students = S.filter(s => (s.active && isEnrolledInMonth(s, m)) || paidOf(s.id, m) > 0);
+  const payments = P.filter(p => p.month === m).sort((a, b) => b.paidAt.localeCompare(a.paidAt));
+  const expenses = X.filter(x => x.month === m).sort((a, b) => b.date.localeCompare(a.date));
+  const due = students.reduce((sum, s) => sum + Math.max(0, s.fee - paidOf(s.id, m)), 0);
+  const expected = students.reduce((sum, s) => sum + s.fee, 0);
+  const collected = payments.reduce((sum, p) => sum + p.amount, 0);
+  const spent = expenses.reduce((sum, x) => sum + x.amount, 0);
+  const summary = [
+    ['মোট প্রাপ্য', expected],
+    ['মোট আদায়', collected],
+    ['মোট বাকি', due],
+    ['মোট খরচ', spent],
+    ['নিট আয়', collected - spent]
+  ];
+  const paymentRows = payments.map(p =>
+    '<tr><td>' + esc(bn(p.paidAt)) + '</td><td>' + esc(sname(p.studentId)) + '</td><td>' + esc(bn(p.month)) + '</td><td>' +
+      esc(p.method || 'ক্যাশ') + '</td><td>' + taka(p.amount) + '</td></tr>'
+  ).join('');
+  const expenseRows = expenses.map(x =>
+    '<tr><td>' + esc(bn(x.date)) + '</td><td>' + esc(bn(x.month)) + '</td><td>' + esc(x.title) + '</td><td>' + taka(x.amount) + '</td></tr>'
+  ).join('');
+  return '<h2>মাসিক সারাংশ</h2><table class="print-summary"><tbody><tr>' +
+    summary.map(item => '<th>' + item[0] + '</th>').join('') +
+    '</tr><tr>' + summary.map(item => '<td>' + taka(item[1]) + '</td>').join('') + '</tr></tbody></table>' +
+    '<h2>পেমেন্ট তালিকা (' + bn(payments.length) + 'টি)</h2><table><thead><tr><th>তারিখ</th><th>স্টুডেন্ট</th><th>মাস</th><th>পদ্ধতি</th><th>টাকা</th></tr></thead><tbody>' +
+    (paymentRows || '<tr><td colspan="5">কোনো পেমেন্ট নেই</td></tr>') +
+    '</tbody><tfoot><tr><th colspan="4">মোট পেমেন্ট</th><th>' + taka(collected) + '</th></tr></tfoot></table>' +
+    '<h2>খরচের তালিকা (' + bn(expenses.length) + 'টি)</h2><table><thead><tr><th>তারিখ</th><th>মাস</th><th>বিবরণ</th><th>টাকা</th></tr></thead><tbody>' +
+    (expenseRows || '<tr><td colspan="4">কোনো খরচ নেই</td></tr>') +
+    '</tbody><tfoot><tr><th colspan="3">মোট খরচ</th><th>' + taka(spent) + '</th></tr></tfoot></table>';
+}
+
+function paymentReportImageDialog() {
+  if (!paymentReportImage) return '';
+  return '<div class="modal-overlay no-print" data-act="close-payment-image">' +
+    '<section class="modal payment-image-modal" role="dialog" aria-modal="true" aria-labelledby="payment-image-title">' +
+      '<h2 id="payment-image-title" style="margin:0 0 8px">রিপোর্টের ছবি তৈরি</h2>' +
+      '<p style="margin:0 0 12px;color:var(--mu)">ছবিটি শেয়ার করবেন, নাকি মোবাইলে ডাউনলোড করে রাখবেন?</p>' +
+      '<img class="payment-image-preview" src="' + esc(paymentReportImageUrl) + '" alt="পেমেন্ট ও খরচ রিপোর্টের ছবি">' +
+      '<div class="acts" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' +
+        '<button class="btn primary" data-act="share-payment-image">শেয়ার করুন</button>' +
+        '<button class="btn ghost" data-act="download-payment-image">ডাউনলোড</button>' +
+        '<button class="btn ghost" data-act="close-payment-image">বন্ধ</button>' +
+      '</div>' +
+    '</section>' +
+  '</div>';
+}
+
+async function createPaymentReportImage(month) {
+  const width = 1000, margin = 40, contentWidth = width - margin * 2;
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('xmlns', ns);
+  svg.setAttribute('width', String(width));
+  svg.setAttribute('viewBox', '0 0 ' + width + ' 1');
+  const measure = document.createElement('canvas').getContext('2d');
+  if (!measure) throw new Error('ছবি তৈরির জন্য ক্যানভাস চালু করা যায়নি।');
+  const font = 'system-ui,-apple-system,"Segoe UI","Noto Sans Bengali",Kalpurush,sans-serif';
+  const addRect = (x, y, w, h, fill, stroke) => {
+    const node = document.createElementNS(ns, 'rect');
+    node.setAttribute('x', String(x)); node.setAttribute('y', String(y));
+    node.setAttribute('width', String(w)); node.setAttribute('height', String(h));
+    node.setAttribute('fill', fill);
+    if (stroke) { node.setAttribute('stroke', stroke); node.setAttribute('stroke-width', '1'); }
+    svg.appendChild(node);
+  };
+  const addText = (x, y, value, size, color, weight, anchor) => {
+    const node = document.createElementNS(ns, 'text');
+    node.setAttribute('x', String(x)); node.setAttribute('y', String(y));
+    node.setAttribute('font-family', font); node.setAttribute('font-size', String(size));
+    node.setAttribute('font-weight', weight || '400'); node.setAttribute('fill', color || '#18211d');
+    if (anchor) node.setAttribute('text-anchor', anchor);
+    node.textContent = String(value);
+    svg.appendChild(node);
+  };
+  const wrap = (value, maxWidth, size) => {
+    measure.font = '400 ' + size + 'px ' + font;
+    const lines = [];
+    let line = '';
+    String(value).split(/\s+/).forEach(word => {
+      if (!word) return;
+      const candidate = line ? line + ' ' + word : word;
+      if (measure.measureText(candidate).width <= maxWidth) { line = candidate; return; }
+      if (line) lines.push(line);
+      line = '';
+      Array.from(word).forEach(char => {
+        const next = line + char;
+        if (line && measure.measureText(next).width > maxWidth) { lines.push(line); line = char; }
+        else line = next;
+      });
+    });
+    if (line || !lines.length) lines.push(line);
+    return lines;
+  };
+  const drawCell = (x, y, w, h, value, opts) => {
+    const o = opts || {};
+    addRect(x, y, w, h, o.fill || '#ffffff', '#cbd4ce');
+    const lines = wrap(value, w - 20, o.size || 15);
+    const textX = o.align === 'right' ? x + w - 10 : x + 10;
+    lines.forEach((line, i) => addText(textX, y + 24 + i * 21, line, o.size || 15, o.color || '#18211d', o.weight || '400', o.align === 'right' ? 'end' : 'start'));
+  };
+  const drawTable = (headers, rows, colWidths, amountCol, emptyText, totalLabel, totalAmount) => {
+    let y = tableY;
+    const headingLines = headers.map((header, i) => wrap(header, colWidths[i] - 20, 15));
+    const headHeight = Math.max(48, Math.max.apply(null, headingLines.map(lines => lines.length)) * 21 + 18);
+    let x = margin;
+    headers.forEach((header, i) => {
+      drawCell(x, y, colWidths[i], headHeight, header, { fill: '#e8efe9', size: 15, weight: '700' });
+      x += colWidths[i];
+    });
+    y += headHeight;
+    const dataRows = rows.length ? rows : [[emptyText]];
+    dataRows.forEach((row, rowIndex) => {
+      const cells = row.length === 1 ? [row[0]] : row;
+      const lineSets = cells.map((value, i) => wrap(value, row.length === 1 ? contentWidth - 20 : colWidths[i] - 20, 15));
+      const rowHeight = Math.max(44, Math.max.apply(null, lineSets.map(lines => lines.length)) * 21 + 18);
+      if (row.length === 1) {
+        drawCell(margin, y, contentWidth, rowHeight, row[0], { fill: '#ffffff', size: 15 });
+      } else {
+        x = margin;
+        row.forEach((value, i) => {
+          drawCell(x, y, colWidths[i], rowHeight, value, {
+            fill: rowIndex % 2 ? '#f8faf8' : '#ffffff',
+            align: i === amountCol ? 'right' : 'left',
+            size: 15
+          });
+          x += colWidths[i];
+        });
+      }
+      y += rowHeight;
+    });
+    x = margin;
+    colWidths.forEach((colWidth, i) => {
+      const last = i === colWidths.length - 1;
+      drawCell(x, y, colWidth, 46, last ? totalAmount : (i === 0 ? totalLabel : ''), {
+        fill: '#f1f4f2', align: last ? 'right' : 'left', weight: '700', size: 15
+      });
+      x += colWidth;
+    });
+    tableY = y + 46;
+  };
+
+  if (document.fonts && document.fonts.ready) await document.fonts.ready;
+  const payments = P.filter(p => p.month === month).sort((a, b) => b.paidAt.localeCompare(a.paidAt));
+  const expenses = X.filter(x => x.month === month).sort((a, b) => b.date.localeCompare(a.date));
+  const students = S.filter(s => (s.active && isEnrolledInMonth(s, month)) || paidOf(s.id, month) > 0);
+  const expected = students.reduce((sum, s) => sum + s.fee, 0);
+  const due = students.reduce((sum, s) => sum + Math.max(0, s.fee - paidOf(s.id, month)), 0);
+  const collected = payments.reduce((sum, p) => sum + p.amount, 0);
+  const spent = expenses.reduce((sum, x) => sum + x.amount, 0);
+  let y = 42;
+  const tutorName = getTutorName();
+  if (tutorName) { addText(margin, y, tutorName, 17, '#5f6d67', '700'); y += 28; }
+  addText(margin, y, 'পেমেন্ট ও খরচ রিপোর্ট (' + bn(month) + ')', 27, '#18211d', '700');
+  y += 30;
+  addText(margin, y, 'তারিখ: ' + bn(today()), 15, '#5f6d67');
+  y += 38;
+  addText(margin, y, 'মাসিক সারাংশ', 21, '#18211d', '700');
+  y += 18;
+  const summary = [
+    ['মোট প্রাপ্য', expected], ['মোট আদায়', collected], ['মোট বাকি', due],
+    ['মোট খরচ', spent], ['নিট আয়', collected - spent]
+  ];
+  const cardGap = 9, cardWidth = (contentWidth - cardGap * 4) / 5, cardY = y + 6;
+  summary.forEach((item, i) => {
+    const x = margin + i * (cardWidth + cardGap);
+    addRect(x, cardY, cardWidth, 82, '#f4f7f5', '#cbd4ce');
+    addText(x + 10, cardY + 28, item[0], 15, '#5f6d67', '600');
+    addText(x + 10, cardY + 59, taka(item[1]), 18, '#1f4d3f', '700');
+  });
+  y = cardY + 112;
+  const paymentsTitle = 'পেমেন্ট তালিকা (' + bn(payments.length) + 'টি)';
+  addText(margin, y, paymentsTitle, 21, '#18211d', '700');
+  y += 10;
+  let tableY = y;
+  drawTable(
+    ['তারিখ', 'স্টুডেন্ট', 'মাস', 'পদ্ধতি', 'টাকা'],
+    payments.map(p => [bn(p.paidAt), sname(p.studentId), bn(p.month), p.method || 'ক্যাশ', taka(p.amount)]),
+    [130, 250, 120, 180, 240], 4, 'কোনো পেমেন্ট নেই', 'মোট পেমেন্ট', taka(collected)
+  );
+  y = tableY + 34;
+  addText(margin, y, 'খরচের তালিকা (' + bn(expenses.length) + 'টি)', 21, '#18211d', '700');
+  y += 10;
+  tableY = y;
+  drawTable(
+    ['তারিখ', 'মাস', 'বিবরণ', 'টাকা'],
+    expenses.map(x => [bn(x.date), bn(x.month), x.title, taka(x.amount)]),
+    [150, 130, 430, 210], 3, 'কোনো খরচ নেই', 'মোট খরচ', taka(spent)
+  );
+  const height = tableY + 30;
+  if (height > 16000) throw new Error('রিপোর্টটি এক ছবিতে অনেক বড়। প্রিন্ট রিপোর্ট ব্যবহার করুন।');
+  svg.setAttribute('height', String(height));
+  svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+  addRect(0, 0, width, height, '#ffffff');
+  svg.insertBefore(svg.lastChild, svg.firstChild);
+
+  const scale = Math.min(2, 16000 / width, 16000 / height, Math.sqrt(24000000 / (width * height)));
+  if (scale < 1) throw new Error('রিপোর্টটি এক ছবিতে অনেক বড়। প্রিন্ট রিপোর্ট ব্যবহার করুন।');
+  const svgUrl = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml;charset=utf-8' }));
+  try {
+    const image = new Image();
+    image.src = svgUrl;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('ছবি তৈরির জন্য ক্যানভাস চালু করা যায়নি।');
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve, reject) => canvas.toBlob(result => result ? resolve(result) : reject(new Error('PNG ছবি তৈরি করা যায়নি।')), 'image/png'));
+    return new File([blob], 'payment-expense-report-' + month + '.png', { type: 'image/png' });
+  } finally {
+    URL.revokeObjectURL(svgUrl);
+  }
+}
+
+function clearPaymentReportImage() {
+  if (paymentReportImageUrl) URL.revokeObjectURL(paymentReportImageUrl);
+  paymentReportImage = null;
+  paymentReportImageUrl = '';
 }
 
 function report(m = repMonth) {
@@ -1362,6 +1620,7 @@ function submitPinDigit(d) {
   pinErr = false;
   if (pinInput.length === 4) {
     if (hashPin(pinInput) === getStoredPin()) {
+      if (!setPinSessionUnlocked(true)) toast('এই ট্যাবে আনলক অবস্থা রাখা যায়নি; refresh করলে আবার পিন দিতে হবে');
       appLocked = false;
       pinInput = '';
       pinErr = false;
@@ -1396,7 +1655,8 @@ function render() {
     (batchExamOpen ? vBatchExam() : '') +
     (ledgerId ? vLedger(ledgerId) : '') +
     (receiptId ? vReceipt(receiptId) : '') +
-    (pendingBackup ? vRestorePreview() : '');
+    (pendingBackup ? vRestorePreview() : '') +
+    paymentReportImageDialog();
 }
 
 /* ---------- events ---------- */
@@ -1408,6 +1668,7 @@ document.addEventListener('keydown', e => {
   }
   if (e.key !== 'Escape') return;
   if (pendingBackup) { pendingBackup = null; render(); }
+  else if (paymentReportImage) { clearPaymentReportImage(); render(); }
   else if (receiptId) { receiptId = null; render(); }
   else if (ledgerId) { ledgerId = null; examFormOpen = false; noteFormOpen = false; render(); }
   else if (batchExamOpen) { batchExamOpen = false; render(); }
@@ -1428,6 +1689,7 @@ document.addEventListener('click', safe(async e => {
   const nb = e.target.closest('nav button');
   if (nb) {
     tab = nb.dataset.tab;
+    if (!setSessionTab(tab)) toast('Refresh-এর পর বর্তমান পেজ রাখা যায়নি');
     if (tab !== 'stu') { editId = null; stuFormOpen = false; }
     ledgerId = null; receiptId = null; batchExamOpen = false; examFormOpen = false; noteFormOpen = false;
     render();
@@ -1468,12 +1730,14 @@ document.addEventListener('click', safe(async e => {
   }
   else if (act === 'lock-now') {
     if (!getStoredPin()) return;
+    const sessionCleared = setPinSessionUnlocked(false);
     appLocked = true;
     pinInput = '';
     pinErr = false;
     pinIntroDone = false;
     ledgerId = null; receiptId = null;
     render();
+    if (!sessionCleared) toast('লক হয়েছে, তবে browser session-এ লক অবস্থা সেভ হয়নি');
     return;
   }
   else if (act === 'toggle-pin-off') {
@@ -1566,6 +1830,7 @@ document.addEventListener('click', safe(async e => {
   else if (act === 'goto-pay') {
     if (t.dataset.month) payMonth = t.dataset.month;
     tab = 'pay';
+    if (!setSessionTab(tab)) toast('Refresh-এর পর বর্তমান পেজ রাখা যায়নি');
     ledgerId = null; receiptId = null; examFormOpen = false; noteFormOpen = false;
     render();
     window.scrollTo(0, 0);
@@ -1700,15 +1965,56 @@ document.addEventListener('click', safe(async e => {
     })));
   }
   else if (act === 'print-pay') {
-    let rows = '';
-    P.filter(p => p.month === payMonth).sort((a, b) => b.paidAt.localeCompare(a.paidAt)).forEach(p => {
-      rows += '<tr><td>' + esc(bn(p.paidAt)) + '</td><td>' + esc(sname(p.studentId)) + '</td><td>' + esc(bn(p.month)) + '</td><td>' + esc(p.method || 'ক্যাশ') + '</td><td>' + taka(p.amount) + '</td></tr>';
-    });
-    let erows = '';
-    X.filter(x => x.month === payMonth).sort((a, b) => b.date.localeCompare(a.date)).forEach(x => {
-      erows += '<tr><td>' + esc(bn(x.date)) + '</td><td>' + esc(bn(x.month)) + '</td><td>' + esc(x.title) + '</td><td>' + taka(x.amount) + '</td></tr>';
-    });
-    printSection('পেমেন্ট ও খরচ রিপোর্ট (' + bn(payMonth) + ')', '<h2>পেমেন্ট তালিকা</h2><table><tr><th>তারিখ</th><th>স্টুডেন্ট</th><th>মাস</th><th>পদ্ধতি</th><th>টাকা</th></tr>' + rows + (rows ? '' : '<tr><td colspan="5">কোনো পেমেন্ট নেই</td></tr>') + '</table><h2>খরচ তালিকা</h2><table><tr><th>তারিখ</th><th>মাস</th><th>বিবরণ</th><th>টাকা</th></tr>' + erows + (erows ? '' : '<tr><td colspan="4">কোনো খরচ নেই</td></tr>') + '</table>');
+    printSection('পেমেন্ট ও খরচ রিপোর্ট (' + bn(payMonth) + ')', paymentPrintReport(payMonth));
+  }
+  else if (act === 'image-pay') {
+    if (paymentReportImageBusy) return;
+    paymentReportImageBusy = true;
+    t.disabled = true;
+    toast('রিপোর্টের ছবি তৈরি হচ্ছে…');
+    try {
+      clearPaymentReportImage();
+      paymentReportImage = await createPaymentReportImage(payMonth);
+      paymentReportImageUrl = URL.createObjectURL(paymentReportImage);
+      render();
+      toast('ছবিটি তৈরি হয়েছে—শেয়ার বা ডাউনলোড বেছে নিন');
+    } finally {
+      paymentReportImageBusy = false;
+      if (t.isConnected) t.disabled = false;
+    }
+  }
+  else if (act === 'close-payment-image') {
+    clearPaymentReportImage();
+    render();
+  }
+  else if (act === 'share-payment-image') {
+    if (!paymentReportImage) return;
+    if (!navigator.share || !navigator.canShare || !navigator.canShare({ files: [paymentReportImage] })) {
+      return toast('এই ব্রাউজারে ছবি শেয়ার করা যাচ্ছে না। ডাউনলোড বেছে নিন।');
+    }
+    try {
+      await navigator.share({ files: [paymentReportImage], title: 'পেমেন্ট ও খরচ রিপোর্ট' });
+      clearPaymentReportImage();
+      render();
+      toast('রিপোর্টের ছবি শেয়ার করা হয়েছে');
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      throw err;
+    }
+  }
+  else if (act === 'download-payment-image') {
+    if (!paymentReportImage) return;
+    const url = URL.createObjectURL(paymentReportImage);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = paymentReportImage.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    clearPaymentReportImage();
+    render();
+    toast('রিপোর্টের ছবি ডাউনলোড হচ্ছে');
   }
   else if (act === 'delstu') {
     if (!confirm('এই স্টুডেন্টের সব হাজিরা ও বেতনের রেকর্ডসহ মুছে যাবে। নিশ্চিত?')) return;
@@ -1746,7 +2052,7 @@ document.addEventListener('click', safe(async e => {
     toast('হাজিরা মুছে ফেলা হয়েছে');
   } else if (act === 'pay') {
     if (t.disabled) return;
-    const row = t.closest('.pay-card');
+    const row = t.closest('.pay-student-card');
     const amt = Number(enDigits(row.querySelector('input[type=number]').value));
     const method = row.querySelector('.pay-method') ? row.querySelector('.pay-method').value : 'ক্যাশ';
     const pdate = row.querySelector('.pay-date') && row.querySelector('.pay-date').value ? row.querySelector('.pay-date').value : today();
@@ -1866,6 +2172,7 @@ document.addEventListener('submit', safe(async e => {
     e.preventDefault();
     const pin = enDigits(String(new FormData(e.target).get('pin') || '').trim());
     if (!/^\d{4}$/.test(pin)) return toast('৪ সংখ্যার সঠিক পিন দিন');
+    if (!setPinSessionUnlocked(false)) return toast('পিন চালু করা যায়নি। Browser session storage পরীক্ষা করুন।');
     if (!setStoredPin(hashPin(pin))) return toast('পিন সেভ করা যায়নি। ব্রাউজার স্টোরেজ পরীক্ষা করুন।');
     pinOffOpen = false;
     render();
@@ -1876,6 +2183,7 @@ document.addEventListener('submit', safe(async e => {
     e.preventDefault();
     const pin = enDigits(String(new FormData(e.target).get('pin') || '').trim());
     if (hashPin(pin) !== getStoredPin()) return toast('বর্তমান পিন মেলেনি');
+    if (!setPinSessionUnlocked(false)) return toast('পিন বন্ধ করা যায়নি। Browser session storage পরীক্ষা করুন।');
     if (!setStoredPin('')) return toast('পিন বন্ধ করা যায়নি। ব্রাউজার স্টোরেজ পরীক্ষা করুন।');
     pinOffOpen = false;
     appLocked = false;
